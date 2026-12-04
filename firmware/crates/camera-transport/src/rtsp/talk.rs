@@ -79,6 +79,7 @@ pub struct Mixer {
     talkers: [Option<Fifo>; MAX_TALKERS],
     next_tick: Option<Instant>,
     limiter: Limiter,
+    output_gain: f32,
     frame: usize,
     prebuffer: usize,
     max_buffer: usize,
@@ -115,6 +116,7 @@ impl Mixer {
             talkers: Default::default(),
             next_tick: None,
             limiter: Limiter::new(rate),
+            output_gain: 1.0,
             frame: speaker_frame(rate),
             prebuffer: prebuffer_ms * ms,
             max_buffer: max_buffer_ms * ms,
@@ -122,6 +124,11 @@ impl Mixer {
             drift: false,
             finished: Vec::new(),
         }
+    }
+
+    /// Speaker level in dB (-40..18), applied to the mix ahead of the limiter, so a boost cannot clip.
+    pub fn set_output_gain_db(&mut self, db: i32) {
+        self.output_gain = 10f32.powf(db.clamp(-40, 18) as f32 / 20.0);
     }
 
     pub fn claim(&mut self) -> Option<usize> {
@@ -314,6 +321,11 @@ impl Mixer {
                 }
             }
         }
+        if self.output_gain != 1.0 {
+            for sample in &mut mix {
+                *sample *= self.output_gain;
+            }
+        }
         Some(self.limiter.process(&mix))
     }
 }
@@ -406,6 +418,11 @@ impl Talkback {
             refused: 0,
             refused_pt: None,
         })
+    }
+
+    /// See [`Mixer::set_output_gain_db`].
+    pub fn set_output_gain_db(&self, db: i32) {
+        self.mixer().set_output_gain_db(db);
     }
 
     /// Backchannel sessions currently holding a talker slot.
@@ -708,6 +725,24 @@ mod tests {
     }
 
     #[test]
+    fn speaker_gain_cannot_bypass_the_final_limiter() {
+        for db in [0, 6, 18] {
+            let mut mixer = Mixer::with_buffers(16_000, 40, 100);
+            mixer.set_output_gain_db(db);
+            let slot = mixer.claim().unwrap();
+            mixer.push(slot, &[0.8; 640]);
+            let block = mixer.next(Instant::now()).unwrap();
+            assert!(block.iter().all(|&v| v.unsigned_abs() <= 29200), "{db} dB");
+        }
+        let mut mixer = Mixer::with_buffers(16_000, 40, 100);
+        mixer.set_output_gain_db(-6);
+        let slot = mixer.claim().unwrap();
+        mixer.push(slot, &[0.1; 640]);
+        let block = mixer.next(Instant::now()).unwrap();
+        assert!((f32::from(block[100]) / 32768.0 - 0.05012).abs() < 0.001);
+    }
+
+    #[test]
     fn the_sum_is_limited_below_full_scale() {
         let mut mixer = Mixer::with_buffers(16_000, 40, 100);
         let t0 = Instant::now();
@@ -807,7 +842,7 @@ mod tests {
         lease.push_rtp(&rtp(100));
         let pcm = talk.next_pcm(Instant::now()).unwrap();
         assert_eq!(pcm.len(), F);
-        assert!(pcm[319] > 1600, "the start gain raises a quiet talker");
+        assert!(pcm[319] > 1600, "the gain raises a quiet talker");
     }
 
     #[test]

@@ -235,9 +235,8 @@ pub fn speaker_loop(
     talk: Arc<Talkback>,
 ) {
     let gain = 10f32.powf(clip_db as f32 / 20.0);
-    // Voice must carry across the street: the mixer already holds speech at -12 dBFS RMS with a
-    // -1 dBFS ceiling, so anything more is loudness bought with clipping, deliberately.
-    let talk_gain = 10f32.powf(talk_db as f32 / 20.0);
+    // The mixer applies the talk gain ahead of its limiter.
+    talk.set_output_gain_db(talk_db);
     let rate = codec_rate();
     let deny = deny_tone();
     let tone = |t: Tone| match t {
@@ -340,16 +339,7 @@ pub fn speaker_loop(
         let mut got = false;
         while let Some(block) = talk.next_pcm(Instant::now()) {
             got = true;
-            // No soft-float pass at 0 dB: the ARM926 has no FPU and this runs per sample.
-            if talk_db == 0 {
-                talk_buf.extend_from_slice(&block);
-            } else {
-                talk_buf.extend(
-                    block
-                        .iter()
-                        .map(|&v| (v as f32 * talk_gain).clamp(-32768.0, 32767.0) as i16),
-                );
-            }
+            talk_buf.extend_from_slice(&block);
         }
         if scheduled && got {
             // Talk right after a scheduled sound keeps the amplifier: no settle, no click.

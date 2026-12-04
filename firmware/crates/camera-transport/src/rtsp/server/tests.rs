@@ -479,13 +479,13 @@ fn negotiated_backchannel_decodes_only_rtp_after_play() {
         send(&mut c, 4); // seven 20 ms packets fill the 100 ms prebuffer plus the 40 ms lead
     }
     assert_eq!(c.call("GET_PARAMETER", URL, &[]).code, 200);
-    // The fake decoder's level 2048, through the start gain: raised and held under the -1 dBFS ceiling.
+    // The first decoded speech frame ramps from unity toward its measured target, without a startup blast.
     let pcm = f.talk.next_pcm(std::time::Instant::now()).unwrap();
     assert_eq!(pcm.len(), 320);
-    assert!(
-        pcm.iter().all(|&s| (6_000..=29_196).contains(&s)),
-        "{pcm:?}"
-    );
+    assert!((2_000..=2_200).contains(&pcm[0]), "{}", pcm[0]);
+    assert!((8_000..=8_400).contains(&pcm[319]), "{}", pcm[319]);
+    assert!(pcm.windows(2).all(|w| w[0] <= w[1]));
+    assert!(pcm.iter().all(|&s| s <= 29_196));
     assert_eq!(c.call("TEARDOWN", URL, &[]).code, 200);
 }
 

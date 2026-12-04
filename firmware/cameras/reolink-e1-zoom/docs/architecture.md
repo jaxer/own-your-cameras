@@ -130,8 +130,8 @@ already sent after it disconnects; that session keeps its talker slot until then
 A phone or browser microphone reaches the backchannel far below the level the speaker needs to fill a room, while
 the speaker hardware already runs at the vendor's full volume. Each talker's decoded packets therefore pass an
 automatic gain (`camera_transport::rtsp::agc`): it follows the smoothed speech level towards -12 dBFS, boosts at
-most +24 dB, starts a session at +12 dB, rises about 6 dB per second, falls about 1.4 dB per packet for loud input
-and holds during pauses below -50 dBFS. One instant-attack limiter with 50 ms release after the mix keeps every
+most +24 dB and cuts at most 18 dB, takes its first gain from the first speech packet, then rises about 6 dB per
+second, falls about 1.4 dB per packet for loud input and holds during pauses below -50 dBFS. One instant-attack limiter with 50 ms release after the mix keeps every
 sample under -1 dBFS.
 
 ## MQTT

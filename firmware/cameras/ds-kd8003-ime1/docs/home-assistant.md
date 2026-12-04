@@ -231,3 +231,7 @@ Video does not go through MQTT: point go2rtc (or a recorder) at the [RTSP stream
 A client that requires the ONVIF backchannel on the RTSP session can send Opus to the device's
 speaker; go2rtc does this for the WebRTC card's microphone. The device accepts Opus with payload
 type 111, as offered in its SDP, or 96, which ffmpeg uses.
+
+A talker's gain is taken from the level of its first speech packet, for PCMU and Opus alike.
+`talk_db` is applied to the mix before the -1 dBFS limiter, so a higher setting is louder without
+digital clipping; the horn itself can still distort.

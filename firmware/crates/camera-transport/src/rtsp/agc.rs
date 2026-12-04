@@ -6,8 +6,10 @@
 const TARGET_RMS: f32 = 0.251;
 /// Largest boost (+24 dB); quieter input stays quiet rather than turning noise into speech level.
 const MAX_GAIN: f32 = 16.0;
-/// Gain for the first packet of a session (+12 dB), so the first word is not lost while adapting.
-const START_GAIN: f32 = 4.0;
+/// Gain before any speech has been measured: unity.
+const START_GAIN: f32 = 1.0;
+/// Largest cut (-18 dB), for speech louder than the target.
+const MIN_GAIN: f32 = 0.125;
 /// Below this packet RMS (-50 dBFS) the input is a pause or room noise: level and gain are held.
 const GATE_RMS: f32 = 0.003_16;
 /// Weight of each speech packet in the smoothed speech level (about 130 ms at 20 ms packets).
@@ -58,14 +60,18 @@ impl TalkGain {
         let rms = (sum / pcm.len() as f32).sqrt();
         let mut want = self.gain;
         if rms >= GATE_RMS {
+            let first_speech = self.level.is_none();
             let level = self.level.map_or(rms, |l| l + (rms - l) * LEVEL_WEIGHT);
             self.level = Some(level);
-            let ideal = (TARGET_RMS / level).clamp(1.0, MAX_GAIN);
-            want = if ideal < want {
-                ideal.max(want * FALL)
+            let ideal = (TARGET_RMS / level).clamp(MIN_GAIN, MAX_GAIN);
+            if first_speech {
+                // The first speech packet sets the gain from its own level; later ones move it gradually.
+                want = ideal;
+            } else if ideal < want {
+                want = ideal.max(want * FALL);
             } else {
-                (want * RISE).min(ideal)
-            };
+                want = (want * RISE).min(ideal);
+            }
         }
         let step = (want - self.gain) / pcm.len() as f32;
         let out = pcm
@@ -155,6 +161,36 @@ mod tests {
     }
 
     #[test]
+    fn first_speech_uses_its_measured_level_for_quiet_and_loud_inputs() {
+        for input in [-40.0, -30.0, -12.0, -3.0] {
+            let (mut agc, mut phase) = (Chain::default(), 0);
+            let mut pcm = packet(input, &mut phase);
+            agc.process(&mut pcm);
+            assert!(peak(&pcm) <= CEILING + 1e-4);
+            // Even the first gain change ramps across its packet; the next is at the measured level.
+            let mut pcm = packet(input, &mut phase);
+            agc.process(&mut pcm);
+            let expected = (input + 24.08).min(-12.0);
+            assert!(
+                (rms_dbfs(&pcm) - expected).abs() < 0.3,
+                "input {input}: {}",
+                rms_dbfs(&pcm)
+            );
+            assert!(peak(&pcm) <= CEILING + 1e-4);
+        }
+    }
+
+    #[test]
+    fn crossing_the_speech_floor_does_not_jump_to_the_selected_gain() {
+        let mut gain = TalkGain::default();
+        let quiet = gain.process(&[100; 320]);
+        let speech = gain.process(&[106; 320]);
+        let boundary = (speech[0] - quiet[319]).abs() * 32768.0;
+        assert!(boundary < 20.0, "introduced boundary step {boundary}");
+        assert!(speech[319] > speech[0]);
+    }
+
+    #[test]
     fn quiet_speech_is_raised_to_the_target_within_a_few_seconds() {
         let (mut agc, mut phase) = (Chain::default(), 0);
         let mut last = Vec::new();
@@ -204,12 +240,19 @@ mod tests {
     }
 
     #[test]
-    fn the_first_packet_starts_boosted() {
+    fn initial_silence_stays_silent_and_does_not_choose_the_first_word_gain() {
         let (mut agc, mut phase) = (Chain::default(), 0);
-        let mut p = packet(-30.0, &mut phase);
-        agc.process(&mut p);
-        let tail = rms_dbfs(&p[280..]);
-        assert!((-19.0..=-17.0).contains(&tail), "{tail}");
+        let mut silence = vec![0; 320];
+        agc.process(&mut silence);
+        assert_eq!(agc.gain.gain(), 1.0);
+        assert!(silence.iter().all(|&s| s == 0));
+        let mut first = packet(-3.0, &mut phase);
+        let before = first[0];
+        agc.process(&mut first);
+        assert!((i32::from(first[0]) - i32::from(before)).abs() < 100);
+        let mut second = packet(-3.0, &mut phase);
+        agc.process(&mut second);
+        assert!((rms_dbfs(&second) + 12.0).abs() < 0.3);
     }
 
     #[test]
@@ -235,6 +278,6 @@ mod tests {
         for _ in 0..50 {
             agc.process(&mut packet(-6.0, &mut phase));
         }
-        assert_eq!(agc.gain.gain, 1.0);
+        assert!(agc.gain.gain < 1.0);
     }
 }
