@@ -8,6 +8,7 @@ pub mod call_link;
 pub mod call_wire;
 pub mod clip;
 pub mod config;
+pub mod echo_mute;
 pub mod home;
 pub mod inputs;
 pub mod keypad_frames;

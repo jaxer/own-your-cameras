@@ -15,6 +15,7 @@ unsafe extern "C" {
     pub fn gm_ao_start() -> i32;
     pub fn gm_audio_rate(rate: u32) -> i32;
     pub fn gm_ao_send(pcm: *const u8, len: u32) -> i32;
+    pub fn gm_ao_queued_frames() -> i32;
     pub fn gm_amp(on: i32) -> i32;
     pub fn gm_codec_set(which: i32, db: i32) -> i32;
     pub fn gm_codec_volume(input: *mut i32, output: *mut i32) -> i32;

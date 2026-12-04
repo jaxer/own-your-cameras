@@ -74,6 +74,7 @@ unsafe extern "C" {
         frame_size: c_int,
         fec: c_int,
     ) -> c_int;
+    fn opus_packet_has_lbrr(packet: *const u8, len: i32) -> c_int;
     fn opus_decoder_destroy(st: *mut OpusDecoder);
 }
 
@@ -170,6 +171,41 @@ impl OpusDecode for Decoder {
         pcm.truncate(n);
         Some(pcm)
     }
+
+    fn conceal(&mut self, samples: usize) -> Option<Vec<i16>> {
+        self.missing(None, samples)
+    }
+
+    fn recover(&mut self, next: &[u8], samples: usize) -> Option<Vec<i16>> {
+        if next.is_empty() || next.len() > MAX_TALK_PACKET {
+            return None;
+        }
+        // SAFETY: libopus reads at most `len` bytes of `next`.
+        let carried = unsafe { opus_packet_has_lbrr(next.as_ptr(), next.len() as i32) };
+        (carried == 1)
+            .then(|| self.missing(Some(next), samples))
+            .flatten()
+    }
+}
+
+impl Decoder {
+    /// Exactly `samples` for one lost packet: from the FEC copy in `next`, or by concealment without one.
+    /// libopus wants the missing duration exact and a multiple of 2.5 ms.
+    fn missing(&mut self, next: Option<&[u8]>, samples: usize) -> Option<Vec<i16>> {
+        let step = self.max / 48;
+        if samples == 0 || samples > self.max || !samples.is_multiple_of(step) {
+            return None;
+        }
+        let (data, len, fec) = match next {
+            Some(next) => (next.as_ptr(), next.len() as i32, 1),
+            None => (std::ptr::null(), 0, 0),
+        };
+        let mut pcm = vec![0; samples];
+        // SAFETY: `data` is null with length 0 (concealment) or `len` readable bytes; `pcm` holds the
+        // `samples` libopus may write.
+        let n = unsafe { opus_decode(self.st, data, len, pcm.as_mut_ptr(), samples as c_int, fec) };
+        (usize::try_from(n) == Ok(samples)).then_some(pcm)
+    }
 }
 
 #[cfg(test)]
@@ -218,6 +254,102 @@ mod tests {
             })
             .fold(f64::MIN, f64::max);
         assert!(best > 20.0, "SNR {best:.1} dB");
+    }
+
+    fn speech_like(frame: usize) -> [i16; MIC_FRAME] {
+        tone(200.0, 48_000.0, frame * MIC_FRAME, MIC_FRAME)
+            .try_into()
+            .unwrap()
+    }
+
+    fn energy(pcm: &[i16]) -> f64 {
+        pcm.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / pcm.len() as f64
+    }
+
+    #[test]
+    fn a_lost_packet_is_concealed_with_audio_that_continues_the_tone() {
+        let mut encoder = Encoder::new().unwrap();
+        let mut decoder = Decoder::new(16_000).unwrap();
+        let mut last = Vec::new();
+        for frame in 0..20 {
+            last = decoder
+                .decode(&encoder.encode(&speech_like(frame)).unwrap())
+                .unwrap();
+        }
+        let concealed = decoder.conceal(320).unwrap();
+        assert_eq!(concealed.len(), 320);
+        assert!(
+            energy(&concealed) > energy(&last) / 4.0,
+            "concealment continues the sound instead of cutting to silence"
+        );
+        // The decoder carries on with the packet after the loss.
+        let after = decoder
+            .decode(&encoder.encode(&speech_like(21)).unwrap())
+            .unwrap();
+        assert_eq!(after.len(), 320);
+        // Durations libopus cannot synthesise are refused, not guessed.
+        assert!(decoder.conceal(0).is_none());
+        assert!(decoder.conceal(333).is_none());
+        assert!(decoder.conceal(speaker_max(16_000) + 40).is_none());
+    }
+
+    #[test]
+    fn a_lost_packet_is_recovered_from_the_copy_in_the_next_one() {
+        // A talker as browsers configure it under loss: speech mode with in-band FEC.
+        const OPUS_APPLICATION_VOIP: c_int = 2048;
+        const OPUS_SET_INBAND_FEC: c_int = 4012;
+        const OPUS_SET_PACKET_LOSS_PERC: c_int = 4014;
+        let mut error = 0;
+        let st = unsafe { opus_encoder_create(48_000, 1, OPUS_APPLICATION_VOIP, &mut error) };
+        assert!(!st.is_null() && error == OPUS_OK);
+        let mut encoder = Encoder(st);
+        unsafe {
+            assert_eq!(
+                opus_encoder_ctl(st, OPUS_SET_BITRATE, 24_000 as c_int),
+                OPUS_OK
+            );
+            assert_eq!(
+                opus_encoder_ctl(st, OPUS_SET_INBAND_FEC, 1 as c_int),
+                OPUS_OK
+            );
+            assert_eq!(
+                opus_encoder_ctl(st, OPUS_SET_PACKET_LOSS_PERC, 20 as c_int),
+                OPUS_OK
+            );
+        }
+        let packets: Vec<Vec<u8>> = (0..30)
+            .map(|frame| encoder.encode(&speech_like(frame)).unwrap())
+            .collect();
+        let mut whole = Decoder::new(16_000).unwrap();
+        let reference: Vec<Vec<i16>> = packets.iter().map(|p| whole.decode(p).unwrap()).collect();
+        // The same call with packet 20 lost.
+        let mut decoder = Decoder::new(16_000).unwrap();
+        for packet in &packets[..20] {
+            decoder.decode(packet).unwrap();
+        }
+        let recovered = decoder
+            .recover(&packets[21], 320)
+            .expect("packet 21 carries a copy of 20");
+        assert_eq!(recovered.len(), 320);
+        assert!(
+            energy(&recovered) > energy(&reference[20]) / 4.0,
+            "the recovered frame carries the lost sound"
+        );
+        assert_eq!(decoder.decode(&packets[21]).unwrap().len(), 320);
+    }
+
+    #[test]
+    fn a_packet_without_an_in_band_copy_recovers_nothing() {
+        // This encoder (64 kbit/s, no FEC requested) sends no copy of the previous frame.
+        let mut encoder = Encoder::new().unwrap();
+        let mut decoder = Decoder::new(16_000).unwrap();
+        decoder
+            .decode(&encoder.encode(&speech_like(0)).unwrap())
+            .unwrap();
+        let next = encoder.encode(&speech_like(2)).unwrap();
+        assert!(decoder.recover(&next, 320).is_none());
+        assert!(decoder.recover(&[], 320).is_none());
+        assert!(decoder.decode(&next).is_some());
     }
 
     #[test]

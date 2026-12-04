@@ -175,6 +175,9 @@ _Static_assert(sizeof(v3_venc_pack)==136&&sizeof(v3_venc_strm)==376,"VENC lease 
 _Static_assert(sizeof(v3_venc_chn)==0x58,"VENC channel attributes: the 88 B of Create/SetChnAttr");
 struct aio_attr {unsigned rate,width,mode,sound,ex,frames,points,channels,clock;};
 struct audio_frame {unsigned width,sound;unsigned virt[2],phys[2];u64 timestamp;unsigned sequence,length,pool[2];};
+/* AO_CHN_STATE_S, HiSilicon MPP: total/free/busy channel buffers. */
+struct ao_state {unsigned total,free,busy;};
+_Static_assert(sizeof(struct ao_state)==12,"AO queue ABI");
 struct aec_frame {struct audio_frame reference;unsigned valid,bind;};
 _Static_assert(sizeof(struct aio_attr)==36&&sizeof(struct audio_frame)==48&&sizeof(struct aec_frame)==56,"audio ABI");
 static struct {
@@ -191,6 +194,7 @@ static struct {
  int(*ai_get)(int,int,struct audio_frame *,struct aec_frame *,int),(*ai_release)(int,int,const struct audio_frame *,const struct aec_frame *);
  int(*ao_set)(int,const struct aio_attr *),(*ao_enable)(int),(*ao_chn_enable)(int,int),(*ao_send)(int,int,const struct audio_frame *,int),(*ao_disable)(int),(*ao_chn_disable)(int,int);
  /* Optional: resolved when present, so a missing one disables its feature instead of the media start. */
+ int(*ao_query)(int,int,struct ao_state *);
  int(*isp_get_key)(void *,int,unsigned *);
  int(*venc_set_attr)(int,const v3_venc_chn *),(*venc_idr)(int,int);
  int(*vpss_set_nrs)(int,const void *),(*vpss_get_nrs)(int,void *),(*vpss_set_sharpen)(int,const void *),(*vpss_get_sharpen)(int,void *);
@@ -212,6 +216,7 @@ static int load(const char *d){char q[192];snprintf(q,sizeof q,"%s/libnative_med
  *(void **)(&a.venc_getfd)=dlsym(h,"HI_MPI_VENC_GetFd"); /* optional: without it the caller polls */
  RESOLVE(capture_mode,"Capture_Mode");RESOLVE(isp_inner,"isplib_inner_param");RESOLVE(isp_saturation,"ISP_Set_Saturation");RESOLVE(isp_set_key,"ISP_SetKeyParam");RESOLVE(isp_preinit,"ISP_PreInit");RESOLVE(isp_register_cb,"ISP_Register_CallBackFunc");RESOLVE(isp_get_mem,"ISP_GetMemSize");RESOLVE(isp_create,"ISP_Create");
  RESOLVE(ao_set,"HI_MPI_AO_SetPubAttr");RESOLVE(ao_enable,"HI_MPI_AO_Enable");RESOLVE(ao_chn_enable,"HI_MPI_AO_EnableChn");RESOLVE(ao_send,"HI_MPI_AO_SendFrame");RESOLVE(ao_disable,"HI_MPI_AO_Disable");RESOLVE(ao_chn_disable,"HI_MPI_AO_DisableChn");
+ OPTIONAL(ao_query,"HI_MPI_AO_QueryChnStat");
  OPTIONAL(isp_get_key,"ISP_GetKeyParam");OPTIONAL(venc_set_attr,"HI_MPI_VENC_SetChnAttr");OPTIONAL(venc_idr,"HI_MPI_VENC_RequestIDR");
  OPTIONAL(vpss_set_nrs,"HI_MPI_VPSS_SetGrpNRSParam");OPTIONAL(vpss_get_nrs,"HI_MPI_VPSS_GetGrpNRSParam");OPTIONAL(vpss_set_sharpen,"HI_MPI_VPSS_SetGrpSharpen");OPTIONAL(vpss_get_sharpen,"HI_MPI_VPSS_GetGrpSharpen");
  RESOLVE(sensor_read,"ISP_Sensor_Reg_Read");RESOLVE(sensor_write,"ISP_Sensor_Reg_Write");
@@ -403,6 +408,15 @@ int gm_ao_start(void){
 int gm_ao_send(const unsigned char *pcm,unsigned len){
  if(!ao_on)return -1;struct audio_frame o;memset(&o,0,sizeof o);o.width=1;o.sound=0;o.virt[0]=(unsigned)(usize)pcm;o.length=len;
  return a.ao_send(0,0,&o,1000);
+}
+/* Buffers queued for output, or -1 when the driver does not report them. */
+int gm_ao_queued_frames(void){
+ if(!ao_on||!a.ao_query)return -1;
+ struct ao_state q;memset(&q,0,sizeof q);
+ int rc=a.ao_query(0,0,&q);
+ /* The queue has six buffers; counts that disagree with that are an ABI mismatch. */
+ if(rc||q.total==0||q.total>6||q.free>q.total||q.busy>q.total||q.free+q.busy!=q.total)return -1;
+ return (int)q.busy;
 }
 static int dac_unmute(void){
  int fd=acodec();if(fd<0)return -1;

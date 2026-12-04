@@ -23,4 +23,10 @@ pub trait OpusEncode: Send {
 /// Decodes one Opus packet (any frame size) into mono samples at the speaker rate it was created for.
 pub trait OpusDecode: Send {
     fn decode(&mut self, payload: &[u8]) -> Option<Vec<i16>>;
+    /// `samples` of audio in place of a packet that never arrived, extrapolated from what was decoded
+    /// before it (packet loss concealment). Costs no more than decoding the packet would have.
+    fn conceal(&mut self, samples: usize) -> Option<Vec<i16>>;
+    /// The `samples` of the lost packet just before `next`, from the in-band copy (FEC) `next` carries of
+    /// it; `None` when it carries none. `next` itself is still to be decoded afterwards.
+    fn recover(&mut self, next: &[u8], samples: usize) -> Option<Vec<i16>>;
 }

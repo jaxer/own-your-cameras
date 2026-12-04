@@ -150,6 +150,7 @@ mosquitto_pub -h MQTT_HOST -u MQTT_USER -P MQTT_PASSWORD -t 'ds-kd8003-ime1/main
 | `call_panel_ring_volume` | Panel ring volume | 0..100 % | 80 |
 | `call_max_talk` | Max talk time | 1..10 min | 3 |
 | `mic_presence_db` | Mic presence boost | 0..6 dB | 3 |
+| `mic_echo_hold_ms` | Mic mute after talk | 0..2000 ms | 500 |
 | `main_resolution` | Main resolution | `1920x1080`, `1280x720`, `640x360` | 1920x1080 |
 | `main_fps` | Main frame rate | 1..30 fps | 30 |
 | `main_kbps` | Main bitrate | 512..4096 kbit/s | 4096 |
@@ -231,3 +232,12 @@ Video does not go through MQTT: point go2rtc (or a recorder) at the [RTSP stream
 A client that requires the ONVIF backchannel on the RTSP session can send Opus to the device's
 speaker; go2rtc does this for the WebRTC card's microphone. The device accepts Opus with payload
 type 111, as offered in its SDP, or 96, which ffmpeg uses.
+
+The microphone is muted while the speaker plays talk, so listeners of the device's streams do not
+hear the talker's own voice coming back. The mute lasts until the audio driver's queue has played
+out, plus `mic_echo_hold_ms` for the sound to die away; 0 turns muting off. When the driver does
+not report its queue (`HI_MPI_AO_QueryChnStat` is optional), a full queue of 280 ms is assumed.
+
+A talker's gain is taken from the level of its first speech packet, for PCMU and Opus alike.
+`talk_db` is applied to the mix before the -1 dBFS limiter, so a higher setting is louder without
+digital clipping; the horn itself can still distort.
