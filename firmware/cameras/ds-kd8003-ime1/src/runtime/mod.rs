@@ -113,6 +113,8 @@ pub struct Device {
     pub led_fd: i32,
     /// Capture and playback take it shared; a sample-rate change (not done here) would take it exclusively.
     pub audio_lock: RwLock<()>,
+    /// When the last audible talk frame will have been played (`echo_mute`): wrapping ms, 0 for none.
+    pub talk_playback_end: AtomicU32,
     /// One lock per VENC channel: reads vs reconfiguration.
     pub video_lock: [Mutex<()>; 2],
 }
@@ -197,6 +199,7 @@ pub fn main(args: &[String]) {
         ir_fd: open_dev("/dev/DDM/pwmIR", O_RDWR),
         led_fd: open_dev("/dev/DDM/led", O_RDWR),
         audio_lock: RwLock::new(()),
+        talk_playback_end: AtomicU32::new(0),
         video_lock: [Mutex::new(()), Mutex::new(())],
     });
     // Live settings: never fail; a bad file or field falls back to defaults and is reported.

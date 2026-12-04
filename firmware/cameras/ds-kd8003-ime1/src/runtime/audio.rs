@@ -9,6 +9,7 @@ use camera_transport::Talkback;
 use camera_transport::microphone::MicFanout;
 use camera_transport::resample::Decimator;
 use ds_kd8003_ime1_cam::call::Tone;
+use ds_kd8003_ime1_cam::echo_mute::{self, EchoMute};
 use ds_kd8003_ime1_cam::speaker::{self, Frame, Scheduler};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -75,6 +76,8 @@ pub fn capture_loop(
     };
     let mut pcm = vec![0u8; 8192];
     let mut presence = ds_kd8003_ime1_cam::presence::Presence::new(codec_rate());
+    let mut echo = EchoMute::new(codec_rate());
+    let mut echo_hold_ms = 0u32;
     let mut frames_seen = 0u32;
     while !g.stop.load(Ordering::Relaxed) {
         let (mut len, mut pts) = (0u32, 0u64);
@@ -115,9 +118,30 @@ pub fn capture_loop(
                 presence.set(db);
                 g.log(format!("mic: presence boost {db} dB"));
             }
+            let hold = reader
+                .get(ds_kd8003_ime1_cam::settings::MIC_ECHO_HOLD_MS)
+                .unwrap_or(0)
+                .max(0) as u32;
+            if hold != echo_hold_ms || frames_seen == 0 {
+                echo_hold_ms = hold;
+                g.log(format!("mic: mute after talk {hold} ms"));
+            }
         }
         frames_seen = frames_seen.wrapping_add(1);
         presence.process(&mut samples);
+        let end = g.talk_playback_end.load(Ordering::Relaxed);
+        let mut silent = echo_mute::muted(g.now_ms(), end, echo_hold_ms);
+        if !silent && echo_hold_ms > 0 && end != 0 {
+            // Clear the expired deadline: left in place it would mute again once the wrapping clock
+            // came round. A frame sent meanwhile keeps its newer deadline.
+            if let Err(current) =
+                g.talk_playback_end
+                    .compare_exchange(end, 0, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                silent = echo_mute::muted(g.now_ms(), current, echo_hold_ms);
+            }
+        }
+        echo.process(&mut samples, silent);
         fanout.push(pts, &samples);
     }
 }
@@ -195,6 +219,29 @@ fn send(g: &Device, frame: &[i16]) -> i32 {
     let _guard = g.audio_lock.read().unwrap();
     // SAFETY: bytes is alive for the (copying) send.
     unsafe { gm_ao_send(bytes.as_ptr(), bytes.len() as u32) }
+}
+
+/// Sends one talk frame. An audible one also sets the microphone's mute deadline: provisional
+/// while the send may block, then from the queue the driver reports.
+fn send_talk(g: &Device, frame: &[i16]) -> i32 {
+    let audible = echo_mute::loud(frame);
+    if audible {
+        g.talk_playback_end
+            .store(echo_mute::sending_end(g.now_ms()), Ordering::Relaxed);
+    }
+    let rc = send(g, frame);
+    if audible {
+        let queued = {
+            let _guard = g.audio_lock.read().unwrap();
+            // SAFETY: read-only AO status; the bridge validates the SDK structure.
+            unsafe { gm_ao_queued_frames() }
+        };
+        g.talk_playback_end.store(
+            echo_mute::playback_end(g.now_ms(), u32::try_from(queued).ok()),
+            Ordering::Relaxed,
+        );
+    }
+    rc
 }
 
 fn amp(g: &Device, on: bool) {
@@ -382,7 +429,7 @@ pub fn speaker_loop(
             talk_amp_until = Some(now + TALK_HOLD);
             while talk_buf.len() >= frame_len {
                 let frame: Vec<i16> = talk_buf.drain(..frame_len).collect();
-                let rc = send(&g, &frame);
+                let rc = send_talk(&g, &frame);
                 if rc != 0 {
                     g.st.lock().unwrap().speaker_rc = rc;
                     break;
@@ -399,7 +446,7 @@ pub fn speaker_loop(
             // Pad the tail to a whole frame, then let the amplifier go.
             if !talk_buf.is_empty() {
                 talk_buf.resize(frame_len, 0);
-                let _ = send(&g, &talk_buf);
+                let _ = send_talk(&g, &talk_buf);
                 talk_buf.clear();
             }
             amp(&g, false);
