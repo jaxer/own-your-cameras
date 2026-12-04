@@ -4,6 +4,10 @@
 //! Each talker has its own decoder (at the speaker rate) and gain. Their packets arrive at independent times, so a pure
 //! [`Mixer`] keeps one sample FIFO per talker and emits 20 ms blocks on its own real-time output clock:
 //! taking "one packet per talker per call" would instead play two talkers one after another at double rate.
+//!
+//! Packets lost on the way are found by their RTP sequence numbers. A short Opus loss is filled in by the
+//! decoder (the in-band copy in the next packet, else concealment), so the voice keeps its timing and the
+//! talker's buffer its depth; a buffer that runs dry all the same fades out and back in rather than cutting.
 
 use super::agc::{Limiter, TalkGain};
 use crate::opus::{OpusDecode, PAYLOAD_TYPE, speaker_frame, speaker_max};
@@ -16,6 +20,19 @@ pub const MAX_TALKERS: usize = 4;
 /// A talker joins the mix (and rejoins after running dry) once this much audio is buffered. Wi-Fi delivery
 /// to the cameras stalls for more than 40 ms now and then, which a 40 ms buffer turned into audible gaps.
 const PREBUFFER_MS: usize = 100;
+/// The same for an Opus talker, who reaches the camera over WebRTC, often from a phone on Wi-Fi: 180 ms
+/// rides out a 200 ms wait where 100 ms rides out 120 ms. Such a call measured 82 waits of 60..376 ms in
+/// 330 s and ran the 100 ms buffer dry 8 times. The longest waits stay with the buffer a talker earns by
+/// running dry: covering 376 ms from the start would delay every call by 400 ms, and 180 ms plus the lead
+/// keeps the camera's share of the delay near 220 ms. PCMU talkers (the indoor panel, recorders: wired,
+/// 1 late packet in a call) keep 100 ms.
+const OPUS_PREBUFFER_MS: usize = 180;
+/// A buffer that runs dry fades out over this long, and back in when the talker rejoins, instead of
+/// stepping to silence mid-waveform (a click).
+const FADE_MS: usize = 5;
+/// The longest run of lost Opus packets filled in by the decoder. Concealment is a guess that decays
+/// toward silence as a loss goes on; a longer gap is a pause or an outage and plays as one.
+const CONCEAL_MAX_MS: usize = 100;
 /// A talker's FIFO never holds more than this: older samples are dropped rather than played late. Room for
 /// Surveillance Station's bursts (two 140 ms packets every 300 ms) behind their prebuffer.
 const MAX_BUFFER_MS: usize = 800;
@@ -49,6 +66,10 @@ struct Fifo {
     /// Extra buffering this talker earned by running dry: [`REBUFFER_STEP`] each time, up to
     /// [`REBUFFER_MAX_MS`], so jitter that emptied the buffer once does not empty it again.
     extra: usize,
+    /// This talker's own base prebuffer when it is above the mixer's (samples).
+    floor: usize,
+    /// The buffer ran dry: the next audio fades in.
+    ran_dry: bool,
 }
 
 const REBUFFER_STEP_MS: usize = 40;
@@ -69,6 +90,23 @@ pub struct TalkStats {
     /// [`LATE`]: delivery jitter as the camera saw it.
     pub max_gap_ms: u64,
     pub late: u64,
+    pub loss: LossStats,
+}
+
+/// What the network did to one talk session's packets, counted by RTP sequence number. With the jitter
+/// counters above it tells loss (`lost`) from late delivery (`late`, `rebuffers`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LossStats {
+    /// Packets that never arrived.
+    pub lost: u64,
+    /// Of those, the ones filled in by the Opus decoder: all but long gaps and PCMU.
+    pub concealed: u64,
+    /// Of the concealed ones, those recovered from the in-band copy in the next packet.
+    pub fec: u64,
+    /// Packets that arrived and did not decode.
+    pub decode_failed: u64,
+    /// Duplicates and packets that arrived after their place in the sequence had passed; not played.
+    pub stale: u64,
 }
 
 /// A wait between packets longer than this is late delivery (20 ms frames arrive every 20 ms).
@@ -150,6 +188,21 @@ impl Mixer {
         None
     }
 
+    /// Raises one talker's base prebuffer to `ms` (never lowers it).
+    pub fn prebuffer_at_least(&mut self, slot: usize, ms: usize) {
+        let samples = ms * self.frame / TICK.as_millis() as usize;
+        if let Some(Some(fifo)) = self.talkers.get_mut(slot) {
+            fifo.floor = fifo.floor.max(samples);
+        }
+    }
+
+    /// Records what the session's packets went through, for its stats.
+    pub fn report(&mut self, slot: usize, loss: LossStats) {
+        if let Some(Some(fifo)) = self.talkers.get_mut(slot) {
+            fifo.stats.loss = loss;
+        }
+    }
+
     /// Stats of closed sessions whose remaining audio has finished playing.
     pub fn take_finished(&mut self) -> Vec<TalkStats> {
         std::mem::take(&mut self.finished)
@@ -183,10 +236,11 @@ impl Mixer {
         // threshold covers it: the jitter cushion left is the whole base prebuffer, plus what this
         // talker earned by running dry.
         let lead = self.lead_samples();
-        let base = self.prebuffer + fifo.extra + lead;
+        let own = self.prebuffer.max(fifo.floor);
+        let base = own + fifo.extra + lead;
         let gap = (fifo.max_gap.as_micros() * self.frame as u128 / TICK.as_micros()) as usize;
         let need = fifo.largest.max(gap);
-        if need <= self.prebuffer {
+        if need <= own {
             return base;
         }
         // Never more than half the FIFO, so the next burst always fits behind it.
@@ -201,6 +255,7 @@ impl Mixer {
                 largest: fifo.largest.max(samples.len()),
                 max_gap: gap_after(fifo, now),
                 extra: fifo.extra,
+                floor: fifo.floor,
                 ..Fifo::default()
             }),
             _ => return,
@@ -271,6 +326,7 @@ impl Mixer {
         let drift = self.drift;
         let low = self.prebuffer / 2;
         let high = self.prebuffer * 2 + self.lead_samples();
+        let fade_len = FADE_MS * frame / TICK.as_millis() as usize;
         for fifo in self.talkers.iter_mut().flatten().filter(|t| t.playing) {
             // Clock drift between the sender and this output empties or fills the buffer slowly; play a
             // block from 1 % fewer or more samples (inaudible) to hold it instead of running dry.
@@ -284,41 +340,43 @@ impl Mixer {
             } else {
                 frame
             };
-            if level >= want && want != frame {
+            let mut block: Vec<f32> = if level >= want && want != frame {
                 let src: Vec<f32> = fifo.samples.drain(..want).collect();
-                for (i, out) in mix.iter_mut().enumerate() {
-                    let pos = i as f32 * (want - 1) as f32 / (frame - 1) as f32;
-                    let k = pos as usize;
-                    let f = pos - k as f32;
-                    let next = src[(k + 1).min(want - 1)];
-                    *out += src[k] + (next - src[k]) * f;
-                }
                 fifo.stats.played += want as u64;
-                if fifo.samples.is_empty() && !fifo.closing {
-                    fifo.playing = false;
+                (0..frame)
+                    .map(|i| {
+                        let pos = i as f32 * (want - 1) as f32 / (frame - 1) as f32;
+                        let k = pos as usize;
+                        let next = src[(k + 1).min(want - 1)];
+                        src[k] + (next - src[k]) * (pos - k as f32)
+                    })
+                    .collect()
+            } else {
+                let take = frame.min(level);
+                fifo.stats.played += take as u64;
+                // A closed talker's last block is short by design: that is the end of its audio, not a loss.
+                if take < frame && !fifo.closing {
+                    fifo.stats.underruns += 1;
+                }
+                fifo.samples.drain(..take).collect()
+            };
+            if std::mem::take(&mut fifo.ran_dry) {
+                fade(&mut block, fade_len, false);
+            }
+            // The buffer is empty: what follows is silence until the talker has buffered again, so this
+            // block ends in a fade rather than a step (the rest of a short block is zero-filled).
+            if fifo.samples.is_empty() {
+                fade(&mut block, fade_len, true);
+                fifo.playing = false;
+                if !fifo.closing {
+                    fifo.ran_dry = true;
                     fifo.stats.rebuffers += 1;
                     let ms = frame / TICK.as_millis() as usize;
                     fifo.extra = (fifo.extra + REBUFFER_STEP_MS * ms).min(REBUFFER_MAX_MS * ms);
                 }
-                continue;
             }
-            // An underrun is zero-filled; an emptied talker buffers again before it rejoins.
-            let take = frame.min(fifo.samples.len());
-            for (out, sample) in mix.iter_mut().zip(fifo.samples.drain(..take)) {
+            for (out, sample) in mix.iter_mut().zip(&block) {
                 *out += sample;
-            }
-            fifo.stats.played += take as u64;
-            // A closed talker's last block is short by design: that is the end of its audio, not a loss.
-            if take < frame && !fifo.closing {
-                fifo.stats.underruns += 1;
-            }
-            if fifo.samples.is_empty() {
-                fifo.playing = false;
-                if !fifo.closing {
-                    fifo.stats.rebuffers += 1;
-                    let ms = self.frame / TICK.as_millis() as usize;
-                    fifo.extra = (fifo.extra + REBUFFER_STEP_MS * ms).min(REBUFFER_MAX_MS * ms);
-                }
             }
         }
         if self.output_gain != 1.0 {
@@ -327,6 +385,16 @@ impl Mixer {
             }
         }
         Some(self.limiter.process(&mix))
+    }
+}
+
+/// Ramps the end of `block` down to silence (`out`) or its start up from silence, linearly over `len` samples.
+fn fade(block: &mut [f32], len: usize, out: bool) {
+    let len = len.min(block.len());
+    let at = if out { block.len() - len } else { 0 };
+    for (i, sample) in block[at..at + len].iter_mut().enumerate() {
+        let up = i as f32 / len as f32;
+        *sample *= if out { 1.0 - up } else { up };
     }
 }
 
@@ -349,6 +417,65 @@ pub struct TalkLease {
     /// Packets refused (not RTP, or a payload type other than Opus or PCMU) and the last refused type.
     refused: u64,
     refused_pt: Option<u8>,
+    sequence: Sequence,
+    loss: LossStats,
+    /// Samples in this talker's last decoded Opus packet: the length of a lost one. 0 before the first.
+    opus_frame: usize,
+}
+
+/// A forward jump in sequence numbers up to this is packets lost; a larger one, or a step back of more
+/// than [`MAX_MISORDER`], is a sender that started over (RFC 3550, appendix A.1).
+const MAX_DROPOUT: u16 = 3000;
+const MAX_MISORDER: u16 = 100;
+
+/// Where a packet falls in its talker's RTP sequence.
+#[derive(Debug, PartialEq, Eq)]
+enum Arrival {
+    /// The next packet to play, after `lost` that never came.
+    Next { lost: u16 },
+    /// A duplicate, or a packet whose place has passed: not played.
+    Stale,
+}
+
+/// One talker's RTP sequence tracking: pure, 16-bit wraparound included.
+#[derive(Default)]
+struct Sequence {
+    /// The newest packet's sequence number, timestamp and source.
+    last: Option<(u16, u32, u32)>,
+    /// After a packet far out of sequence: the number that, arriving next, shows the sender started over.
+    restart: Option<u16>,
+}
+
+impl Sequence {
+    fn arrive(&mut self, seq: u16, timestamp: u32, source: u32) -> Arrival {
+        let next = (seq, timestamp, source);
+        let lost = match self.last {
+            Some((last, at, from)) if from == source => {
+                let ahead = seq.wrapping_sub(last);
+                if ahead == 0 {
+                    // A sender that never numbers its packets still advances its timestamp, and plays.
+                    if timestamp == at {
+                        return Arrival::Stale;
+                    }
+                    0
+                } else if ahead < MAX_DROPOUT {
+                    ahead - 1
+                } else if last.wrapping_sub(seq) <= MAX_MISORDER {
+                    return Arrival::Stale;
+                } else if self.restart == Some(seq) {
+                    0
+                } else {
+                    self.restart = Some(seq.wrapping_add(1));
+                    return Arrival::Stale;
+                }
+            }
+            // The first packet, or another stream in the same session.
+            _ => 0,
+        };
+        self.last = Some(next);
+        self.restart = None;
+        Arrival::Next { lost }
+    }
 }
 
 /// One talker's decoders, chosen per packet by payload type. PCMU is decoded and interpolated from
@@ -417,6 +544,9 @@ impl Talkback {
             level: LevelStats::default(),
             refused: 0,
             refused_pt: None,
+            sequence: Sequence::default(),
+            loss: LossStats::default(),
+            opus_frame: 0,
         })
     }
 
@@ -445,28 +575,51 @@ impl Talkback {
     fn log(&self, s: TalkStats) {
         let ms = |samples: u64| samples * 1000 / u64::from(self.rate);
         eprintln!(
-            "talk: session ended received_ms={} played_ms={} underruns={} rebuffers={} overflow_ms={} max_gap_ms={} late={}",
+            "talk: session ended received_ms={} played_ms={} underruns={} rebuffers={} overflow_ms={} max_gap_ms={} late={} lost={} concealed={} fec={} decode_failed={} stale={}",
             ms(s.received),
             ms(s.played),
             s.underruns,
             s.rebuffers,
             ms(s.overflow),
             s.max_gap_ms,
-            s.late
+            s.late,
+            s.loss.lost,
+            s.loss.concealed,
+            s.loss.fec,
+            s.loss.decode_failed,
+            s.loss.stale
         );
     }
 }
 
 impl TalkLease {
     /// One RTP packet from this talker. Malformed packets and payload types other than Opus (111, 96) and
-    /// PCMU (0) are ignored.
+    /// PCMU (0) are ignored, as are duplicates and packets that arrive after their place has passed.
+    ///
+    /// Opus packets lost just before this one (up to [`CONCEAL_MAX_MS`]) are filled in first. Lost PCMU is
+    /// not: its talkers are wired and lose nothing, G.711 has no concealment of its own, and repeating
+    /// the last frame of a voice buzzes more than the splice it would hide.
     pub fn push_rtp(&mut self, packet: &[u8]) {
         let Some((codec, payload)) = rtp_payload(packet) else {
             self.refused += 1;
             self.refused_pt = packet.get(1).map(|b| b & 127);
             return;
         };
+        // `rtp_payload` has checked the 12-byte header.
+        let word = |at: usize| {
+            u32::from_be_bytes([packet[at], packet[at + 1], packet[at + 2], packet[at + 3]])
+        };
+        let seq = u16::from_be_bytes([packet[2], packet[3]]);
+        let Arrival::Next { lost } = self.sequence.arrive(seq, word(4), word(8)) else {
+            self.loss.stale += 1;
+            return;
+        };
+        self.loss.lost += u64::from(lost);
+        if codec == Codec::Opus {
+            self.conceal(usize::from(lost), payload);
+        }
         let Some(pcm) = self.decoder.decode(codec, payload) else {
+            self.loss.decode_failed += 1;
             return;
         };
         let max = match codec {
@@ -478,13 +631,57 @@ impl TalkLease {
             self.refused_pt = packet.get(1).map(|b| b & 127);
             return;
         }
+        if codec == Codec::Opus {
+            if self.opus_frame == 0 {
+                self.talk
+                    .mixer()
+                    .prebuffer_at_least(self.slot, OPUS_PREBUFFER_MS);
+            }
+            self.opus_frame = pcm.len();
+        }
+        self.play(pcm, true);
+    }
+
+    /// Fills in `lost` Opus packets ahead of `next`, the packet that followed them: the last from the copy
+    /// `next` carries of it when it does, the others (and that one otherwise) by the decoder's concealment.
+    ///
+    /// Each costs the decoder at most what decoding the packet would have, in the time the packet left
+    /// free: concealment skips the entropy decoding and the transform and extrapolates the last pitch
+    /// period, and a copy is one more speech-layer decode.
+    fn conceal(&mut self, lost: usize, next: &[u8]) {
+        let frame = self.opus_frame;
+        let longest = self.talk.rate as usize * CONCEAL_MAX_MS / 1000;
+        if lost == 0 || frame == 0 || lost * frame > longest {
+            return;
+        }
+        for i in 0..lost {
+            let copy = (i + 1 == lost)
+                .then(|| self.decoder.opus.recover(next, frame))
+                .flatten();
+            let recovered = copy.is_some();
+            let Some(pcm) = copy
+                .or_else(|| self.decoder.opus.conceal(frame))
+                .filter(|pcm| pcm.len() == frame)
+            else {
+                return;
+            };
+            self.loss.concealed += 1;
+            self.loss.fec += u64::from(recovered);
+            self.play(pcm, false);
+        }
+    }
+
+    /// Decoded or concealed audio on its way to the mixer: filter, gain, and the level log for audio
+    /// that was `heard` from the talker rather than synthesised.
+    fn play(&mut self, pcm: Vec<i16>, heard: bool) {
         let before = rms(&pcm);
         let pcm = match &mut self.filter {
             Some(filter) => filter.process(&pcm),
             None => pcm,
         };
-        let after = rms(&pcm);
-        self.level.add(before, after);
+        if heard {
+            self.level.add(before, rms(&pcm));
+        }
         let samples = self.gain.process(&pcm);
         self.talk.mixer().push(self.slot, &samples);
     }
@@ -549,7 +746,11 @@ impl Drop for TalkLease {
                 20.0 * self.gain.gain().log10()
             );
         }
-        let stats = self.talk.mixer().release(self.slot);
+        let stats = {
+            let mut mixer = self.talk.mixer();
+            mixer.report(self.slot, self.loss);
+            mixer.release(self.slot)
+        };
         if let Some(stats) = stats {
             self.talk.log(stats);
         }
@@ -601,11 +802,24 @@ fn rtp_payload(packet: &[u8]) -> Option<(Codec, &[u8])> {
 pub(crate) mod fake {
     use super::*;
 
-    /// Fake codec: a payload's first byte becomes 20 ms of that constant level (× 16).
+    /// What the fake codec plays for a concealed packet (× 16).
+    pub(crate) const CONCEALED: u8 = 5;
+    /// A payload with this first byte does not decode.
+    pub(crate) const CORRUPT: u8 = 0;
+
+    /// Fake codec: a payload's first byte becomes 20 ms of that constant level (× 16). A second byte is
+    /// the in-band copy of the packet before it, at that level; concealment plays [`CONCEALED`].
     struct Level;
     impl OpusDecode for Level {
         fn decode(&mut self, payload: &[u8]) -> Option<Vec<i16>> {
-            (!payload.is_empty()).then(|| vec![i16::from(payload[0]) * 16; 320])
+            let level = *payload.first().filter(|&&level| level != CORRUPT)?;
+            Some(vec![i16::from(level) * 16; 320])
+        }
+        fn conceal(&mut self, samples: usize) -> Option<Vec<i16>> {
+            Some(vec![i16::from(CONCEALED) * 16; samples])
+        }
+        fn recover(&mut self, next: &[u8], samples: usize) -> Option<Vec<i16>> {
+            Some(vec![i16::from(*next.get(1)?) * 16; samples])
         }
     }
 
@@ -626,8 +840,32 @@ mod tests {
     /// 20 ms at 16 kHz.
     const F: usize = 320;
 
-    fn rtp(level: u8) -> Vec<u8> {
-        vec![0x80, PAYLOAD_TYPE, 0, 1, 0, 0, 0, 0, 1, 2, 3, 4, level]
+    /// Opus packet number `seq` of a talker, 20 ms (960 ticks of the 48 kHz RTP clock) after the one before.
+    fn rtp(seq: u16, level: u8) -> Vec<u8> {
+        let mut packet = vec![0x80, PAYLOAD_TYPE];
+        packet.extend(seq.to_be_bytes());
+        packet.extend((u32::from(seq) * 960).to_be_bytes());
+        packet.extend([1, 2, 3, 4, level]);
+        packet
+    }
+
+    /// As [`rtp`], carrying an in-band copy of the packet before it at `copy`.
+    fn rtp_with_copy(seq: u16, level: u8, copy: u8) -> Vec<u8> {
+        let mut packet = rtp(seq, level);
+        packet.push(copy);
+        packet
+    }
+
+    /// Everything the talker's buffer holds, as the fake codec's level of each 20 ms frame. Levels up to 6
+    /// are below the gain control's speech gate, so they pass at unity and read back exactly.
+    fn buffered(talk: &Talkback, lease: &TalkLease) -> Vec<u8> {
+        let mixer = talk.mixer();
+        let samples = &mixer.talkers[lease.slot].as_ref().unwrap().samples;
+        samples
+            .iter()
+            .step_by(F)
+            .map(|s| (s * 32768.0 / 16.0).round() as u8)
+            .collect()
     }
 
     fn ms(n: u64) -> Duration {
@@ -814,8 +1052,8 @@ mod tests {
         let mut leases: Vec<_> = (0..MAX_TALKERS).map(|_| talk.claim().unwrap()).collect();
         assert!(talk.claim().is_none());
         assert_eq!(talk.talkers(), MAX_TALKERS);
-        for _ in 0..6 {
-            leases[0].push_rtp(&rtp(100));
+        for seq in 0..6 {
+            leases[0].push_rtp(&rtp(seq, 100));
         }
         drop(leases.remove(0));
         assert_eq!(talk.talkers(), MAX_TALKERS, "its last 120 ms still play");
@@ -832,17 +1070,219 @@ mod tests {
     fn rtp_from_a_talker_reaches_the_speaker_with_gain() {
         let talk = fake_talkback();
         let mut lease = talk.claim().unwrap();
-        for _ in 0..6 {
-            lease.push_rtp(&rtp(100));
+        for seq in 0..10 {
+            lease.push_rtp(&rtp(seq, 100));
         }
         assert!(
             talk.next_pcm(Instant::now()).is_none(),
-            "the talker is still within its 140 ms buffer (100 ms plus the 40 ms lead)"
+            "the talker is still within its 220 ms buffer (an Opus talker's 180 ms plus the 40 ms lead)"
         );
-        lease.push_rtp(&rtp(100));
+        lease.push_rtp(&rtp(10, 100));
         let pcm = talk.next_pcm(Instant::now()).unwrap();
         assert_eq!(pcm.len(), F);
         assert!(pcm[319] > 1600, "the gain raises a quiet talker");
+    }
+
+    #[test]
+    fn a_lost_opus_packet_is_concealed_in_its_place() {
+        let talk = fake_talkback();
+        let mut lease = talk.claim().unwrap();
+        lease.push_rtp(&rtp(7, 1));
+        lease.push_rtp(&rtp(8, 2));
+        lease.push_rtp(&rtp(10, 3)); // 9 never came
+        assert_eq!(buffered(&talk, &lease), [1, 2, fake::CONCEALED, 3]);
+        assert_eq!(
+            lease.loss,
+            LossStats {
+                lost: 1,
+                concealed: 1,
+                ..LossStats::default()
+            }
+        );
+    }
+
+    #[test]
+    fn the_last_lost_packet_comes_from_the_copy_in_the_next_one_when_it_carries_one() {
+        let talk = fake_talkback();
+        let mut lease = talk.claim().unwrap();
+        lease.push_rtp(&rtp(0, 1));
+        lease.push_rtp(&rtp_with_copy(2, 3, 2)); // 1 lost, and carried again by 2
+        assert_eq!(buffered(&talk, &lease), [1, 2, 3]);
+        // Three lost: the copy is of the last one only, the two before it are concealed.
+        lease.push_rtp(&rtp_with_copy(6, 4, 6));
+        assert_eq!(
+            buffered(&talk, &lease),
+            [1, 2, 3, fake::CONCEALED, fake::CONCEALED, 6, 4]
+        );
+        assert_eq!(
+            lease.loss,
+            LossStats {
+                lost: 4,
+                concealed: 4,
+                fec: 2,
+                ..LossStats::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_loss_across_the_sequence_wraparound_is_one_packet_not_65_535() {
+        let talk = fake_talkback();
+        let mut lease = talk.claim().unwrap();
+        lease.push_rtp(&rtp(65_534, 1));
+        lease.push_rtp(&rtp(65_535, 2));
+        lease.push_rtp(&rtp(0, 3));
+        lease.push_rtp(&rtp(2, 4)); // 1 never came
+        assert_eq!(buffered(&talk, &lease), [1, 2, 3, fake::CONCEALED, 4]);
+        lease.push_rtp(&rtp(65_535, 2)); // and an old one from before the wrap is still old
+        assert_eq!(buffered(&talk, &lease).len(), 5);
+        assert_eq!((lease.loss.lost, lease.loss.stale), (1, 1));
+    }
+
+    #[test]
+    fn duplicates_and_packets_that_arrive_after_their_place_are_not_played() {
+        let talk = fake_talkback();
+        let mut lease = talk.claim().unwrap();
+        lease.push_rtp(&rtp(10, 1));
+        lease.push_rtp(&rtp(10, 1)); // sent twice
+        lease.push_rtp(&rtp(12, 3)); // 11 is late: concealed
+        lease.push_rtp(&rtp(11, 2)); // and not played out of order when it does come
+        lease.push_rtp(&rtp(13, 4));
+        assert_eq!(buffered(&talk, &lease), [1, fake::CONCEALED, 3, 4]);
+        assert_eq!(
+            lease.loss,
+            LossStats {
+                lost: 1,
+                concealed: 1,
+                stale: 2,
+                ..LossStats::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_gap_longer_than_100_ms_is_a_pause_and_nothing_is_synthesised() {
+        let talk = fake_talkback();
+        let mut lease = talk.claim().unwrap();
+        lease.push_rtp(&rtp(0, 1));
+        lease.push_rtp(&rtp(6, 2)); // five lost, 100 ms: the longest run filled in
+        assert_eq!(buffered(&talk, &lease).len(), 7);
+        lease.push_rtp(&rtp_with_copy(13, 3, 6)); // six lost: none, not even from the copy
+        assert_eq!(buffered(&talk, &lease).len(), 8);
+        assert_eq!(
+            lease.loss,
+            LossStats {
+                lost: 11,
+                concealed: 5,
+                ..LossStats::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_loss_before_the_first_packet_or_in_pcmu_is_counted_and_not_synthesised() {
+        let talk = fake_talkback();
+        let mut lease = talk.claim().unwrap();
+        let pcmu = |seq: u8| {
+            let mut packet = vec![0x80, 0, 0, seq, 0, 0, 0, seq, 1, 2, 3, 4];
+            packet.extend([0xff; 160]);
+            packet
+        };
+        lease.push_rtp(&pcmu(0));
+        lease.push_rtp(&pcmu(2));
+        // The Opus packet length is not known yet either: nothing to conceal the first loss with.
+        lease.push_rtp(&rtp(4, 1));
+        assert_eq!(buffered(&talk, &lease).len(), 3);
+        assert_eq!((lease.loss.lost, lease.loss.concealed), (2, 0));
+    }
+
+    #[test]
+    fn a_sender_that_starts_over_is_followed_from_its_second_packet() {
+        let mut sequence = Sequence::default();
+        assert_eq!(sequence.arrive(40_000, 0, 1), Arrival::Next { lost: 0 });
+        // Far behind: one such packet is a stray, the next in its own sequence is a restart.
+        assert_eq!(sequence.arrive(100, 960, 1), Arrival::Stale);
+        assert_eq!(sequence.arrive(101, 1920, 1), Arrival::Next { lost: 0 });
+        assert_eq!(sequence.arrive(103, 3840, 1), Arrival::Next { lost: 1 });
+        // Another stream in the session starts its own sequence at once.
+        assert_eq!(sequence.arrive(9, 0, 2), Arrival::Next { lost: 0 });
+        // A sender that never numbers its packets is played as long as its timestamp moves.
+        assert_eq!(sequence.arrive(9, 960, 2), Arrival::Next { lost: 0 });
+        assert_eq!(sequence.arrive(9, 960, 2), Arrival::Stale);
+    }
+
+    #[test]
+    fn a_packet_that_does_not_decode_is_counted_and_the_session_log_carries_the_loss() {
+        let talk = fake_talkback();
+        let mut lease = talk.claim().unwrap();
+        lease.push_rtp(&rtp(0, 1));
+        lease.push_rtp(&rtp(1, fake::CORRUPT));
+        lease.push_rtp(&rtp_with_copy(3, 2, 6));
+        let expected = LossStats {
+            lost: 1,
+            concealed: 1,
+            fec: 1,
+            decode_failed: 1,
+            stale: 0,
+        };
+        assert_eq!(lease.loss, expected);
+        // The closed session's stats, logged once its audio has played, carry the lease's counters.
+        drop(lease);
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let mut finished = Vec::new();
+        for tick in 0..5 {
+            let mut mixer = talk.mixer();
+            mixer.next(t0 + ms(20 * tick));
+            finished.extend(mixer.take_finished());
+        }
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].loss, expected);
+        assert_eq!(finished[0].received, 3 * F as u64);
+    }
+
+    #[test]
+    fn an_opus_talker_buffers_180_ms_and_a_pcmu_talker_100_ms() {
+        let mut mixer = Mixer::with_buffers(16_000, 100, 800);
+        let t0 = Instant::now();
+        let (opus, pcmu) = (mixer.claim().unwrap(), mixer.claim().unwrap());
+        mixer.prebuffer_at_least(opus, OPUS_PREBUFFER_MS);
+        mixer.push_at(opus, &[0.1; 8 * F], t0);
+        mixer.push_at(pcmu, &[0.2; 5 * F], t0);
+        let block = mixer.next(t0).unwrap();
+        assert!(
+            (f32::from(block[100]) / 32768.0 - 0.2).abs() < 1e-3,
+            "160 ms of Opus is still buffering, 100 ms of PCMU plays"
+        );
+        mixer.push_at(opus, &[0.1; F], t0);
+        let block = mixer.next(t0 + ms(20)).unwrap();
+        assert!((f32::from(block[100]) / 32768.0 - 0.3).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_buffer_that_runs_dry_fades_out_and_the_talker_fades_back_in() {
+        let mut mixer = Mixer::with_buffers(16_000, 40, 800);
+        let t0 = Instant::now();
+        let a = mixer.claim().unwrap();
+        mixer.push_at(a, &[0.5; 2 * F], t0);
+        let full = mixer.next(t0).unwrap();
+        assert!(
+            full.iter().all(|&s| s > 16_000),
+            "no fade while audio follows"
+        );
+        // The last buffered block ends in a 5 ms (80-sample) ramp to silence, not a step.
+        let last = mixer.next(t0 + ms(20)).unwrap();
+        assert!(last[..F - 80].iter().all(|&s| s > 16_000));
+        assert!(last[F - 80..].windows(2).all(|w| w[1] < w[0]));
+        assert!(last[F - 1] < 300, "{}", last[F - 1]);
+        // Rejoining (after 80 ms: it ran dry once), it ramps up over the same 5 ms.
+        for _ in 0..5 {
+            mixer.push_at(a, &[0.5; F], t0 + ms(40));
+        }
+        let back = mixer.next(t0 + ms(40)).unwrap();
+        assert_eq!(back[0], 0);
+        assert!(back[..80].windows(2).all(|w| w[1] > w[0]));
+        assert!(back[80..].iter().all(|&s| s > 16_000));
+        assert!(mixer.next(t0 + ms(60)).unwrap().iter().all(|&s| s > 16_000));
     }
 
     #[test]
@@ -921,11 +1361,16 @@ mod tests {
                 crate::microphone::encode_pcm8k_mono(&[x]).unwrap()[0]
             })
             .collect();
-        let mut packet = vec![0x80, 0, 0, 1, 0, 0, 0, 0, 1, 2, 3, 4];
-        packet.extend(&tone);
-        for _ in 0..7 {
+        for seq in 0..6u8 {
+            let mut packet = vec![0x80, 0, 0, seq, 0, 0, 0, seq, 1, 2, 3, 4];
+            packet.extend(&tone);
             lease.push_rtp(&packet);
         }
+        assert!(talk.next_pcm(Instant::now()).is_none());
+        let mut packet = vec![0x80, 0, 0, 6, 0, 0, 0, 6, 1, 2, 3, 4];
+        packet.extend(&tone);
+        lease.push_rtp(&packet);
+        // A PCMU talker joins after its 100 ms buffer plus the 40 ms lead: seven packets.
         let pcm = talk.next_pcm(Instant::now()).unwrap();
         assert_eq!(pcm.len(), F, "8 kHz in, 20 ms at the 16 kHz speaker out");
         let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap();

@@ -120,12 +120,13 @@ Each path offers H.264 video (track 0) and Opus audio (track 1, RFC 7587: PT 111
 www.onvif.org/ver20/backchannel`, as go2rtc does for two-way audio, also gets a `sendonly` Opus track 2 to talk on
 (TCP interleaved only). Up to four clients may talk at once; a fifth SETUP of track 2 gets 453. Each talker has its
 own decoder (at the speaker rate, 48 kHz here) and gain; a mixer sums the talkers on its own 20 ms output clock,
-joins a talker after 100 ms of buffered audio (on the tested cameras Wi-Fi delivery stalled for more than 40 ms now
-and then), caps each
+joins an Opus talker after 180 ms of buffered audio and a PCMU talker after 100 ms (delivery over Wi-Fi stalls for
+tens to hundreds of milliseconds now and then), fills in up to 100 ms of lost Opus packets from the next packet's
+in-band copy or the decoder's concealment, fades a buffer that runs dry out and back in, caps each
 talker at 200 ms, starts each burst 40 ms ahead so the speaker hardware keeps a lead, and plays out what a talker
 already sent after it disconnects; that session keeps its talker slot until then, at most 200 ms
 (`camera_transport::rtsp::talk`). Each finished session logs one line:
-`talk: session ended received_ms=… played_ms=… underruns=… rebuffers=… overflow_ms=…`.
+`talk: session ended received_ms=… played_ms=… underruns=… rebuffers=… overflow_ms=… max_gap_ms=… late=… lost=… concealed=… fec=… decode_failed=… stale=…`.
 
 A phone or browser microphone reaches the backchannel far below the level the speaker needs to fill a room, while
 the speaker hardware already runs at the vendor's full volume. Each talker's decoded packets therefore pass an

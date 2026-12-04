@@ -463,8 +463,10 @@ fn negotiated_backchannel_decodes_only_rtp_after_play() {
         &[("Require", "www.onvif.org/ver20/backchannel")],
     );
     assert_eq!(c.call("SETUP", &track, &transport).code, 200);
-    let packet = [0x80, 111, 0, 1, 0, 0, 0, 0, 1, 2, 3, 4, 0x80];
-    let send = |c: &mut Client, channel: u8| {
+    let mut seq = 0u8;
+    let mut send = |c: &mut Client, channel: u8| {
+        seq += 1;
+        let packet = [0x80, 111, 0, seq, 0, 0, 0, seq, 1, 2, 3, 4, 0x80];
         c.r.get_mut()
             .write_all(&[b'$', channel, 0, packet.len() as u8])
             .unwrap();
@@ -475,8 +477,8 @@ fn negotiated_backchannel_decodes_only_rtp_after_play() {
     assert!(f.talk.next_pcm(std::time::Instant::now()).is_none());
     assert_eq!(c.call("PLAY", URL, &[]).code, 200);
     send(&mut c, 5); // RTCP channel: must not reach the speaker.
-    for _ in 0..7 {
-        send(&mut c, 4); // seven 20 ms packets fill the 100 ms prebuffer plus the 40 ms lead
+    for _ in 0..11 {
+        send(&mut c, 4); // eleven 20 ms packets fill an Opus talker's 180 ms prebuffer plus the 40 ms lead
     }
     assert_eq!(c.call("GET_PARAMETER", URL, &[]).code, 200);
     // The first decoded speech frame ramps from unity toward its measured target, without a startup blast.
@@ -883,9 +885,9 @@ fn the_onvif_path_carries_pcmu_both_ways_while_the_camera_paths_keep_opus() {
     assert_eq!(rtp[1] & 127, 0, "PCMU payload type");
     assert_eq!(rtp.len(), 12 + 160);
     assert_eq!(f.audio.viewers(), 0, "the Opus hub has no listener");
-    let mut packet = vec![0x80, 0, 0, 1, 0, 0, 0, 0, 1, 2, 3, 4];
-    packet.extend([0x9f; 160]); // a loud constant level
-    for _ in 0..7 {
+    for seq in 0..7 {
+        let mut packet = vec![0x80, 0, 0, seq, 0, 0, 0, seq, 1, 2, 3, 4];
+        packet.extend([0x9f; 160]); // a loud constant level
         let stream = c.r.get_mut();
         stream.write_all(&[b'$', 4, 0, packet.len() as u8]).unwrap();
         stream.write_all(&packet).unwrap();
