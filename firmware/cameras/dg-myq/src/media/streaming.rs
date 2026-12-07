@@ -313,7 +313,7 @@ pub fn serve_media(
         if let Some(run) = auxiliary {
             if let Err(error) = run(VideoControls {
                 updates,
-                scene,
+                scene: Arc::clone(&scene),
                 infrared: Arc::clone(&infrared),
             }) {
                 eprintln!("dg-myq: MQTT: {error}");
@@ -325,7 +325,7 @@ pub fn serve_media(
                     .unwrap_or(initial_ir);
             }
         }
-        run_lighting(IrMode::from_setting(saved_ir), &infrared);
+        run_lighting(IrMode::from_setting(saved_ir), &infrared, &scene);
         Ok(())
     })?;
     let snapshots = std::env::var_os("ONVIF_PORT").is_some();

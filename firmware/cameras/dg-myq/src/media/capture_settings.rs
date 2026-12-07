@@ -2,6 +2,7 @@
 
 use super::chroma::Tuning;
 use super::contrast::ContrastCurves;
+use super::day_night::LightSample;
 use super::exposure::{Exposure, StatisticsSetup};
 use super::goke;
 use super::sharpness::SharpnessTuning;
@@ -186,6 +187,12 @@ impl CaptureSettings {
             }
         }
         if let Some(observation) = self.scene.observation(Instant::now()) {
+            if observation.at >= self.exposure_sample_after {
+                self.scene.record_light(LightSample {
+                    at: observation.at,
+                    luma_at_max_exposure: self.exposure.luma_at_max_exposure(observation.luma),
+                });
+            }
             self.adjust_color(video, observation);
             self.adjust_exposure(video, observation)?;
         }

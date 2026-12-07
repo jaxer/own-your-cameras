@@ -196,6 +196,9 @@ routes, and reboot. Use a DHCP reservation for a stable stream address.
 | `main_bitrate`, `main_gop`, `main_fps_target` | Maximum bitrate, keyframe interval and output frame rate |
 | `ir_mode` | Day, night or light-triggered automatic switching |
 
+When the photocell reading is unavailable, Auto uses the image sensor.
+In Night it briefly turns off the IR lamp to check for daylight.
+
 If saved exposure or sharpness settings prevent media startup, back up
 `/rom/oyc/settings.json` over maintenance SSH. Remove `anti_flicker` and
 `auto_exposure` for exposure failures, or `sharpness` for edge-filter
