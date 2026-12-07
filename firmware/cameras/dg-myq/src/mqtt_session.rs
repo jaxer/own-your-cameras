@@ -226,7 +226,11 @@ pub(super) fn run(
             }
         }
     };
-    publish(&mut reporter, readings, media::ambient_light().ok());
+    #[cfg(all(target_os = "linux", target_arch = "arm"))]
+    let ambient = infrared.ambient_light();
+    #[cfg(not(all(target_os = "linux", target_arch = "arm")))]
+    let ambient = None;
+    publish(&mut reporter, readings, ambient);
     let mut next_sample = Instant::now() + telemetry::SAMPLE_EVERY;
     let mut video_changes = VideoChanges::default();
     while !STOP.load(Ordering::Relaxed) {
@@ -285,7 +289,7 @@ pub(super) fn run(
             break;
         }
         #[cfg(all(target_os = "linux", target_arch = "arm"))]
-        match infrared.poll(now) {
+        match infrared.poll(now, video.as_ref().and_then(|video| video.scene.light(now))) {
             Ok(true) => {
                 if let (Some(spec), Some(value)) = (
                     settings.spec(controls::IR_MODE),
@@ -303,7 +307,11 @@ pub(super) fn run(
             video.infrared.update(infrared.night());
         }
         if now >= next_sample {
-            publish(&mut reporter, sampler.sample(), media::ambient_light().ok());
+            #[cfg(all(target_os = "linux", target_arch = "arm"))]
+            let ambient = infrared.ambient_light();
+            #[cfg(not(all(target_os = "linux", target_arch = "arm")))]
+            let ambient = None;
+            publish(&mut reporter, sampler.sample(), ambient);
             next_sample = now + telemetry::SAMPLE_EVERY;
         }
         if let Err(error) = settings.tick(now.saturating_duration_since(started)) {

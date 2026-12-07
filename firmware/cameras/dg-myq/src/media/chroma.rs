@@ -73,10 +73,15 @@ impl Tuning {
         let matrix = bytes
             .get(MATRIX_START..MATRIX_START + 24)
             .ok_or_else(|| io::Error::other("truncated JXH42 color matrix"))?;
+        let mut matrix: [i16; 12] =
+            std::array::from_fn(|i| i16::from_le_bytes([matrix[2 * i], matrix[2 * i + 1]]));
+        // The T821-B0 ISP feeds blue and red into the opposite input columns.
+        for row in matrix[..9].chunks_exact_mut(3) {
+            row.swap(0, 2);
+        }
         Ok(Self {
             curve: curve.try_into().expect("fixed curve slice"),
-            // First of four RGB-to-YUV matrices selected by stock startup.
-            matrix: std::array::from_fn(|i| i16::from_le_bytes([matrix[2 * i], matrix[2 * i + 1]])),
+            matrix,
         })
     }
 
@@ -128,7 +133,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restores_the_owner_curve_after_night() {
+    fn loads_the_board_color_tuning() {
         let mut file = [0; MATRIX_START + 96];
         file[..4].copy_from_slice(b"GKTU");
         file[RECORD_HEADER..CURVE_START]
@@ -136,7 +141,20 @@ mod tests {
         let curve = std::array::from_fn(|index| (index ^ 0x5a) as u8);
         file[CURVE_START..CURVE_START + CURVE_BYTES].copy_from_slice(&curve);
         file[MATRIX_HEADER..MATRIX_START].copy_from_slice(&[0x5a, 0xba, 0, 0, 96, 0, 0, 0]);
+        let coefficients = [
+            300i16, 600, 124, -35, -601, 636, 636, -511, -125, 16, 128, 128,
+        ];
+        for (target, coefficient) in file[MATRIX_START..MATRIX_START + 24]
+            .chunks_exact_mut(2)
+            .zip(coefficients)
+        {
+            target.copy_from_slice(&coefficient.to_le_bytes());
+        }
         let tuning = Tuning::from_tuning(&file).unwrap();
+        assert_eq!(
+            tuning.matrix(PictureSettings::default()).coefficients,
+            [124, 600, 300, 636, -601, -35, -125, -511, 636, 16, 128, 128],
+        );
         let night = tuning.chroma(true);
         assert_eq!(night.curve, [0; CURVE_BYTES]);
         let day = tuning.chroma(false);

@@ -71,6 +71,12 @@ impl Exposure {
         }
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "arm")))]
+    pub fn luma_at_max_exposure(self, luma: u32) -> u32 {
+        let maximum = u64::from(LONGEST) << MAX_GAIN_STEP;
+        u32::try_from(u64::from(luma) * maximum / self.effective_exposure()).unwrap_or(u32::MAX)
+    }
+
     fn effective_exposure(self) -> u64 {
         u64::from(self.shutter) << self.gain_step
     }
@@ -108,6 +114,25 @@ fn shutter_for(request: u32, flicker: AntiFlicker, rounding: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_luma_across_shutter_and_gain_changes() {
+        let maximum = Exposure {
+            shutter: LONGEST,
+            gain_step: MAX_GAIN_STEP,
+        };
+        let shorter = Exposure {
+            shutter: LONGEST / 2,
+            ..maximum
+        };
+        let lower_gain = Exposure {
+            gain_step: MAX_GAIN_STEP - 1,
+            ..maximum
+        };
+        assert_eq!(maximum.luma_at_max_exposure(1920), 1920);
+        assert_eq!(shorter.luma_at_max_exposure(960), 1920);
+        assert_eq!(lower_gain.luma_at_max_exposure(960), 1920);
+    }
 
     #[test]
     fn compensates_around_a_neutral_target() {

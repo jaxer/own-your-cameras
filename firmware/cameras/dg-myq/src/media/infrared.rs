@@ -1,5 +1,7 @@
 //! Filter selector and IR illumination on the T821-B0 board.
-use super::{ambient_light, day_night::LightWindow};
+use super::SceneStatistics;
+use super::day_night::{AutomaticLight, LightAction, LightSample};
+use super::goke::AmbientLight;
 use crate::STOP;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
@@ -59,6 +61,17 @@ fn lock_outputs() -> io::Result<File> {
         return Err(io::Error::last_os_error());
     }
     Ok(lock)
+}
+
+pub fn ambient_light() -> io::Result<u16> {
+    let _lock = lock_outputs().map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            io::Error::new(error.kind(), "camera service owns the ambient light sensor")
+        } else {
+            error
+        }
+    })?;
+    AmbientLight::default().read()
 }
 
 struct Output {
@@ -134,8 +147,39 @@ impl IrMode {
 }
 
 struct AutoLight {
-    window: LightWindow,
+    control: AutomaticLight,
     next: Instant,
+}
+
+impl AutoLight {
+    fn new(now: Instant) -> Self {
+        Self {
+            control: AutomaticLight::new(),
+            next: now,
+        }
+    }
+
+    fn poll(
+        &mut self,
+        now: Instant,
+        night: bool,
+        sensor: &mut AmbientLight,
+        sample: Option<LightSample>,
+    ) -> Option<LightAction> {
+        if now >= self.next {
+            let value = sensor.read().ok().filter(|value| (1..1023).contains(value));
+            self.next = now
+                + if value.is_some() {
+                    LIGHT_SAMPLE_INTERVAL
+                } else {
+                    LIGHT_RETRY_INTERVAL
+                };
+            if let Some(action) = self.control.sample_photocell(value, night) {
+                return Some(action);
+            }
+        }
+        self.control.poll_image(now, night, sample)
+    }
 }
 
 struct Infrared {
@@ -143,6 +187,7 @@ struct Infrared {
     filter: Output,
     night: bool,
     automatic: Option<AutoLight>,
+    sensor: AmbientLight,
     _lock: File,
 }
 
@@ -157,10 +202,8 @@ impl Infrared {
             lamp,
             filter,
             night,
-            automatic: (mode == IrMode::Auto).then(|| AutoLight {
-                window: LightWindow::new(),
-                next: now,
-            }),
+            automatic: (mode == IrMode::Auto).then(|| AutoLight::new(now)),
+            sensor: AmbientLight::default(),
             _lock: lock,
         };
         infrared.lamp.set(night)?;
@@ -181,10 +224,7 @@ impl Infrared {
 
     fn set_mode(&mut self, mode: IrMode, now: Instant) -> io::Result<()> {
         if mode == IrMode::Auto {
-            self.automatic.get_or_insert_with(|| AutoLight {
-                window: LightWindow::new(),
-                next: now,
-            });
+            self.automatic.get_or_insert_with(|| AutoLight::new(now));
         } else {
             self.set(mode == IrMode::Night)?;
             self.automatic = None;
@@ -198,28 +238,15 @@ impl Infrared {
         })
     }
 
-    fn poll(&mut self, now: Instant) -> io::Result<()> {
+    fn poll(&mut self, now: Instant, sample: Option<LightSample>) -> io::Result<()> {
         let Some(light) = &mut self.automatic else {
             return Ok(());
         };
-        if now < light.next {
-            return Ok(());
+        match light.poll(now, self.night, &mut self.sensor, sample) {
+            Some(LightAction::Position(night)) => self.set(night),
+            Some(LightAction::Lamp(enabled)) => self.lamp.set(enabled),
+            None => Ok(()),
         }
-        let sample = match ambient_light() {
-            Ok(value) if value < 1024 => value,
-            _ => {
-                // Keep the last applied position while fresh readings are unavailable.
-                light.window = LightWindow::new();
-                light.next = now + LIGHT_RETRY_INTERVAL;
-                return Ok(());
-            }
-        };
-        light.next = now + LIGHT_SAMPLE_INTERVAL;
-        let night = light.window.sample(sample, self.night);
-        if night != self.night {
-            self.set(night)?;
-        }
-        Ok(())
     }
 }
 
@@ -251,6 +278,10 @@ impl InfraredController {
         self.outputs.as_ref().map(|outputs| outputs.night)
     }
 
+    pub fn ambient_light(&mut self) -> Option<u16> {
+        self.outputs.as_mut()?.sensor.read().ok()
+    }
+
     pub fn set_mode(&mut self, mode: IrMode, now: Instant) -> io::Result<()> {
         let result = match &mut self.outputs {
             Some(outputs) => outputs.set_mode(mode, now),
@@ -271,9 +302,9 @@ impl InfraredController {
     }
 
     /// Returns true when the controller has recovered ownership of the outputs.
-    pub fn poll(&mut self, now: Instant) -> io::Result<bool> {
+    pub fn poll(&mut self, now: Instant, sample: Option<LightSample>) -> io::Result<bool> {
         if let Some(outputs) = &mut self.outputs {
-            if let Err(error) = outputs.poll(now) {
+            if let Err(error) = outputs.poll(now, sample) {
                 self.release(now);
                 return Err(error);
             }
@@ -291,13 +322,14 @@ impl InfraredController {
     }
 }
 
-pub(super) fn run_lighting(mode: IrMode, position: &InfraredPosition) {
+pub(super) fn run_lighting(mode: IrMode, position: &InfraredPosition, scene: &SceneStatistics) {
     if STOP.load(Ordering::Relaxed) {
         return;
     }
     let mut controller = InfraredController::start(mode, Instant::now());
     while !STOP.load(Ordering::Relaxed) {
-        if let Err(error) = controller.poll(Instant::now()) {
+        let now = Instant::now();
+        if let Err(error) = controller.poll(now, scene.light(now)) {
             eprintln!("dg-myq: IR filter and light: {error}");
         }
         position.update(controller.night());

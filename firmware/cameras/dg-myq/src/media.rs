@@ -29,7 +29,11 @@ fn retry_video_startup<T>(
 }
 
 #[derive(Default)]
-pub(crate) struct SceneStatistics(Mutex<Option<SceneObservation>>);
+pub(crate) struct SceneStatistics {
+    observation: Mutex<Option<SceneObservation>>,
+    #[cfg(all(target_os = "linux", target_arch = "arm"))]
+    light: Mutex<Option<day_night::LightSample>>,
+}
 
 #[derive(Clone, Copy)]
 struct SceneObservation {
@@ -42,16 +46,32 @@ struct SceneObservation {
 impl SceneStatistics {
     #[cfg(any(test, all(target_os = "linux", target_arch = "arm")))]
     fn record(&self, observation: SceneObservation) {
-        if let Ok(mut sample) = self.0.lock() {
+        if let Ok(mut sample) = self.observation.lock() {
             *sample = Some(observation);
         }
     }
 
     #[cfg(all(target_os = "linux", target_arch = "arm"))]
     fn clear(&self) {
-        if let Ok(mut sample) = self.0.lock() {
+        if let Ok(mut sample) = self.observation.lock() {
             *sample = None;
         }
+        if let Ok(mut sample) = self.light.lock() {
+            *sample = None;
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "arm"))]
+    fn record_light(&self, light: day_night::LightSample) {
+        if let Ok(mut sample) = self.light.lock() {
+            *sample = Some(light);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "arm"))]
+    pub(crate) fn light(&self, now: Instant) -> Option<day_night::LightSample> {
+        let sample = (*self.light.lock().ok()?)?;
+        (now.saturating_duration_since(sample.at) < Duration::from_secs(2)).then_some(sample)
     }
 
     pub fn luma(&self, now: Instant) -> Option<u32> {
@@ -59,7 +79,7 @@ impl SceneStatistics {
     }
 
     fn observation(&self, now: Instant) -> Option<SceneObservation> {
-        let observation = (*self.0.lock().ok()?)?;
+        let observation = (*self.observation.lock().ok()?)?;
         (now.saturating_duration_since(observation.at) < Duration::from_secs(2))
             .then_some(observation)
     }
@@ -163,7 +183,10 @@ mod goke;
 pub use audio::check_audio;
 
 #[cfg(all(target_os = "linux", target_arch = "arm"))]
-pub use goke::{ambient_light, load_dsp, print_state};
+pub use goke::{load_dsp, print_state};
+
+#[cfg(all(target_os = "linux", target_arch = "arm"))]
+pub use infrared::ambient_light;
 
 #[cfg(not(all(target_os = "linux", target_arch = "arm")))]
 pub fn ambient_light() -> io::Result<u16> {

@@ -92,14 +92,23 @@ pub(super) fn open_device(path: &str, flags: i32) -> io::Result<File> {
     Ok(device)
 }
 
-pub fn ambient_light() -> io::Result<u16> {
-    let adc = open_device("/dev/adc", 0)?;
-    // SAFETY: The verified ADC ioctl uses two words despite its encoded size.
-    let mut sample = [0u32, u32::MAX];
-    if unsafe { libc::ioctl(adc.as_raw_fd(), READ_ADC as _, sample.as_mut_ptr()) } < 0 {
-        return Err(io::Error::last_os_error());
+#[derive(Default)]
+pub(super) struct AmbientLight(Option<File>);
+
+impl AmbientLight {
+    pub(super) fn read(&mut self) -> io::Result<u16> {
+        // The stock driver expects one open descriptor across samples.
+        let adc = match &self.0 {
+            Some(adc) => adc,
+            None => self.0.insert(open_device("/dev/adc", 0)?),
+        };
+        // SAFETY: The verified ADC ioctl uses two words despite its encoded size.
+        let mut sample = [0u32, u32::MAX];
+        if unsafe { libc::ioctl(adc.as_raw_fd(), READ_ADC as _, sample.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        u16::try_from(sample[1]).map_err(|_| io::Error::other("invalid Goke light sample"))
     }
-    u16::try_from(sample[1]).map_err(|_| io::Error::other("invalid Goke light sample"))
 }
 
 pub fn print_state() -> io::Result<()> {
