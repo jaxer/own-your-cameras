@@ -41,4 +41,4 @@ jobs:
       - name: Host gate
         run: make gate
       - name: Native builds without vendor SDK inputs
-        run: make -C firmware build-mi360 build-reolink build-ds-kd8003-ime1
+        run: make -C firmware build-mi360 build-reolink build-ds-kd8003-ime1 build-dg-myq

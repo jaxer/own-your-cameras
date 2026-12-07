@@ -28,6 +28,7 @@ MODELS = {
     'mi360': ('MJSXJ10CM / T31 / SC2336', '4.3.4_0376'),
     'reolink-e1-zoom': ('IPC_566SD664M5MP / Cortex-A9', 'v3.1.0.4417_2412122178'),
     'ds-kd8003-ime1': ('DS-KD8003-IME1 / Hi3516CV300 / AR0237', 'V2.2.62 build 230204'),
+    'dg-myq': ('DG-MYQ / T821-B0 / GK7102 / JXH42 / RTL8188FTV', '23.00.00.40'),
 }
 # HiSilicon Hi3516CV300 MPP V1 user-space libraries the DS-KD8003-IME1 application loads; the stock
 # application links them statically. Fetched from OpenIPC at a pinned commit, shipped as third-party
@@ -40,9 +41,12 @@ OPENIPC_SHA256 = {
     'libupvqe.so': 'f2010833455ac1f40a03d8ec8a2e3ba7bd45c6c41ee71773f2c6dca328441f95',
 }
 TARGETS = {'mi360': 'mipsel-unknown-linux-uclibc', 'reolink-e1-zoom': 'armv7-unknown-linux-gnueabihf',
-           'ds-kd8003-ime1': 'armv5te-unknown-linux-uclibceabi'}
-RUST_PACKAGES = {'mi360': ('mi360-cam',), 'reolink-e1-zoom': ('cam', 'cam-launch'), 'ds-kd8003-ime1': ('ds-kd8003-ime1-cam',)}
-BUILD_TARGETS = {'mi360': 'build-mi360', 'reolink-e1-zoom': 'build-reolink', 'ds-kd8003-ime1': 'build-ds-kd8003-ime1'}
+           'ds-kd8003-ime1': 'armv5te-unknown-linux-uclibceabi', 'dg-myq': 'armv5te-unknown-linux-musleabi'}
+RUST_PACKAGES = {'mi360': ('mi360-cam',), 'reolink-e1-zoom': ('cam', 'cam-launch'),
+                 'ds-kd8003-ime1': ('ds-kd8003-ime1-cam',), 'dg-myq': ('dg-myq-cam',)}
+BUILD_TARGETS = {'mi360': 'build-mi360', 'reolink-e1-zoom': 'build-reolink',
+                 'ds-kd8003-ime1': 'build-ds-kd8003-ime1', 'dg-myq': 'build-dg-myq'}
+DROPBEAR_TOOLS = {'mi360': 'mi-360', 'dg-myq': 'ds-kd8003-ime1'}
 
 
 def run(*args, **kwargs):
@@ -104,6 +108,17 @@ def source_paths(model):
         paths += [ROOT / 'tools/mi-360' / n for n in ('build.py', 'firmware.py', 'S99zz_rootssh', 'camera-update', 'camera-mtd-write.c')]
     elif model == 'ds-kd8003-ime1':
         paths = []
+    elif model == 'dg-myq':
+        paths = [camera / 'scripts' / n for n in ('build-install-image.py', 'flash_image.py')]
+        paths += [camera / 'firmware' / n for n in (
+            'rcS', 'start', 'run', 'payload', 'update', 'wifi', 'lease', 'recovery',
+            'set-network', 'load-media', 'stock.lock.json')]
+        paths += [ROOT / 'tools/mi-360/firmware.py', ROOT / 'tools/ds-kd8003-ime1/sync_atomics.c',
+                  camera / 'INSTALL.md']
+        device_docs = ROOT / 'docs/devices/dg-myq'
+        paths += [device_docs / n for n in (
+            'README.md', 'device.jpg', 'board-front.jpg', 'board-revision.jpg',
+            'spi-flash.jpg', 'programmer-setup.jpg')]
     else:
         paths = [camera / 'scripts' / n for n in ('cutover_image.py', 'flash_cutover.py', 'own_your_cameras.py', 'spub.py', 'start_app.py', 'udiv-guard')]
         paths += [camera / 'image/start_app']
@@ -130,6 +145,9 @@ def rust_notices(model):
         seen.add(package)
         pending += [d['pkg'] for d in nodes[package]['deps'] if any(k['kind'] != 'dev' for k in d['dep_kinds'])]
     files, records = {}, []
+    if any(packages[package]['name'] == 'camera-opus' for package in seen):
+        opus = 'opus-' + json.loads((workspace / 'opus.json').read_text())['version']
+        files[f'licenses/{opus}/COPYING'] = workspace / '.tools' / opus / 'COPYING'
     for package in sorted((packages[i] for i in seen), key=lambda p: (p['name'], p['version'])):
         if package['source'] is None: continue
         root = Path(package['manifest_path']).parent
@@ -172,12 +190,10 @@ def package(model, version, workers, writer, output, copyright_file, dropbear_so
     add('DROPBEAR-LICENSE', copyright_file)
     add('INSTALL.md', ROOT / 'firmware/releases' / (model + '.md.in'))
     add('MUSL-COPYRIGHT', ROOT / 'firmware/.tools/zig/lib/libc/musl/COPYRIGHT')
-    opus = 'opus-' + json.loads((ROOT / 'firmware/opus.json').read_text())['version']
-    add('licenses/' + opus + '/COPYING', ROOT / 'firmware/.tools' / opus / 'COPYING')
     notices, dependencies = rust_notices(model)
     for name, path in notices.items(): add(name, path)
     files['licenses/rust-dependencies.json'] = ((json.dumps(dependencies, indent=2) + '\n').encode(), 0o644)
-    tools = ROOT / 'tools' / ('mi-360' if model == 'mi360' else model)
+    tools = ROOT / 'tools' / DROPBEAR_TOOLS.get(model, model)
     for name in ('build_dropbear.py', 'localoptions.h'):
         add('source/' + (tools / name).relative_to(ROOT).as_posix(), tools / name)
     if dropbear_source is not None:
@@ -201,6 +217,23 @@ def package(model, version, workers, writer, output, copyright_file, dropbear_so
             add('third-party/' + name, third_party / name)
         records = json.loads((third_party / 'SOURCES.json').read_text())
         files['third-party/SOURCES.json'] = ((json.dumps(records, indent=2) + '\n').encode(), 0o644)
+    elif model == 'dg-myq':
+        firmware = ROOT / 'firmware'
+        camera = firmware / 'cameras/dg-myq'
+        build = firmware / 'target' / TARGETS[model] / 'release'
+        for name in ('dg-myq-cam', 'xzminidec'):
+            add('bin/' + name, build / name)
+        add('bin/dropbearmulti-arm926', workers / 'dropbearmulti-arm926')
+        pin = json.loads((camera / 'xz-embedded.json').read_text())
+        source = 'xz-embedded-' + pin['revision']
+        name = f'third-party/{source}.tar.gz'
+        add(name, firmware / '.tools' / f'{source}.tar.gz')
+        data, _ = files[name]
+        if digest(data) != pin['sha256']:
+            raise ValueError('XZ Embedded source digest mismatch')
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
+            member = archive.extractfile(source + '/COPYING')
+            files['licenses/xz-embedded/COPYING'] = (member.read(), 0o644)
     else:
         for name in ('cam', 'cam-launch'):
             add('bin/' + name, ROOT / 'firmware/cameras/reolink-e1-zoom/target/armv7-unknown-linux-gnueabihf/release' / name)
@@ -242,6 +275,8 @@ def main():
     args = p.parse_args()
     env = os.environ.copy()
     env['PATH'] = str(ROOT / 'firmware/.tools/zig') + ':' + env['PATH']
+    if args.model == 'dg-myq':
+        env['CARGO_TARGET_DIR'] = str(ROOT / 'firmware/target')
     run('make', '-C', ROOT / 'firmware', BUILD_TARGETS[args.model], env=env)
     with tempfile.TemporaryDirectory(prefix='oyc-release-') as directory:
         temporary = Path(directory)
@@ -250,7 +285,7 @@ def main():
             archive = temporary / 'dropbear.tar.bz2'
             download_dropbear(archive)
         if digest(archive.read_bytes()) != DROPBEAR_SHA256: raise ValueError('Dropbear source digest mismatch')
-        tools = ROOT / 'tools' / ('mi-360' if args.model == 'mi360' else args.model)
+        tools = ROOT / 'tools' / DROPBEAR_TOOLS.get(args.model, args.model)
         run('python3', tools / 'build_dropbear.py', archive, '--output-dir', temporary / 'workers', env=env)
         writer = temporary / 'qualified-writer'
         if args.model == 'mi360':

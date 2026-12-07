@@ -75,16 +75,20 @@ impl HighPass {
     }
 
     pub fn process(&mut self, pcm: &[i16]) -> Vec<i16> {
-        pcm.iter()
-            .map(|&v| {
-                let mut y = i64::from(v) << GUARD;
-                for s in &mut self.sections {
-                    y = s.step(y);
-                }
-                ((y + (1 << (GUARD - 1))) >> GUARD).clamp(i64::from(i16::MIN), i64::from(i16::MAX))
-                    as i16
-            })
-            .collect()
+        let mut pcm = pcm.to_vec();
+        self.process_in_place(&mut pcm);
+        pcm
+    }
+
+    pub fn process_in_place(&mut self, pcm: &mut [i16]) {
+        for sample in pcm {
+            let mut y = i64::from(*sample) << GUARD;
+            for s in &mut self.sections {
+                y = s.step(y);
+            }
+            *sample = ((y + (1 << (GUARD - 1))) >> GUARD)
+                .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+        }
     }
 }
 

@@ -588,6 +588,70 @@ fn video_only_config_offers_no_audio_and_rejects_audio_setup() {
 }
 
 #[test]
+fn video_keeps_playing_while_audio_directions_recover_independently() {
+    let f = start(None);
+    let url = format!("rtsp://127.0.0.1/{MAIN_PCMU_PATH}");
+    let require = [("Require", "www.onvif.org/ver20/backchannel")];
+    let mut viewer = Client::connect(f.addr);
+    assert_eq!(
+        viewer
+            .call(
+                "SETUP",
+                &format!("{url}/trackID=0"),
+                &[("Transport", "RTP/AVP/TCP;interleaved=0-1")],
+            )
+            .code,
+        200
+    );
+    assert_eq!(viewer.call("PLAY", &url, &[]).code, 200);
+
+    let mut connecting = Client::connect(f.addr);
+    let offer = connecting.call("DESCRIBE", &url, &require);
+    assert!(offer.body.contains("a=control:trackID=1"));
+    assert!(offer.body.contains("a=control:trackID=2"));
+
+    f.pcmu.set_available(false);
+    f.talk.set_available(false);
+    for (track, channels) in [(1, "2-3"), (2, "4-5")] {
+        assert_eq!(
+            connecting
+                .call(
+                    "SETUP",
+                    &format!("{url}/trackID={track}"),
+                    &[("Transport", &format!("RTP/AVP/TCP;interleaved={channels}"),)],
+                )
+                .code,
+            200
+        );
+    }
+
+    let mut client = Client::connect(f.addr);
+    let video_only = client.call("DESCRIBE", &url, &require);
+    assert_eq!(video_only.code, 200);
+    assert!(video_only.body.contains("m=video"));
+    assert!(!video_only.body.contains("m=audio"));
+
+    f.hub.publish(true, 1_000_000, idr(15));
+    loop {
+        let (channel, packet) = viewer.interleaved();
+        assert_eq!(channel, 0);
+        if packet[1] & 0x80 != 0 && packet[4..8] == 90_000u32.to_be_bytes() {
+            break;
+        }
+    }
+
+    f.talk.set_available(true);
+    let speaker_only = client.call("DESCRIBE", &url, &require);
+    assert!(speaker_only.body.contains("a=control:trackID=2"));
+    assert!(!speaker_only.body.contains("a=control:trackID=1"));
+
+    f.pcmu.set_available(true);
+    let full = client.call("DESCRIBE", &url, &require);
+    assert!(full.body.contains("a=control:trackID=1"));
+    assert!(full.body.contains("a=control:trackID=2"));
+}
+
+#[test]
 fn opus_is_delivered_over_udp_with_its_dynamic_payload_type() {
     let f = start(None);
     let rx = UdpSocket::bind("127.0.0.1:0").unwrap();

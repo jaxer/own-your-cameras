@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+for script in S01logging S10mdev S20urandom; do
+    "/etc/init.d/$script" start
+done
+
+mount -t tmpfs /dev/ram0 /mnt/ramdisk
+cp -Rf /etc/* /mnt/ramdisk
+mount -o bind /mnt/ramdisk /etc
+mount -o bind /mnt/ramdisk /tmp
+mount -t jffs2 -o nodev,nosuid,noexec /dev/mtdblock4 /rom
+mount -t jffs2 -o nodev,nosuid,noexec /dev/mtdblock5 /npc
+
+# Configure the network before loading the radio. Keep IPv6 and forwarding off.
+for setting in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+    [ ! -e "$setting" ] || printf '1\n' > "$setting"
+done
+printf '0\n' > /proc/sys/net/ipv4/ip_forward
+: > /etc/resolv.conf
+ifconfig lo 127.0.0.1 up
+echo /sbin/mdev > /proc/sys/kernel/hotplug
+mdev -s
+
+# The stock camera app used to service the board watchdog.
+if [ -c /dev/watchdog ]; then
+    watchdog -t 2 -T 25 /dev/watchdog
+fi
+
+/oyc/start </dev/null &
+/oyc/wifi || printf 'OYC Wi-Fi unavailable\n' >&2
+: > /tmp/oyc-wifi-finished

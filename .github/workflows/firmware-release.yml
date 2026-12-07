@@ -1,7 +1,7 @@
 name: Firmware binary release
 on:
   push:
-    tags: ['mi360-v*', 'reolink-e1-zoom-v*', 'ds-kd8003-ime1-v*']
+    tags: ['mi360-v*', 'reolink-e1-zoom-v*', 'ds-kd8003-ime1-v*', 'dg-myq-v*']
   workflow_dispatch:
     inputs:
       version:
@@ -34,7 +34,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import os, re
-          match = re.fullmatch(r'(mi360|reolink-e1-zoom|ds-kd8003-ime1)-v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?', os.environ['VERSION'])
+          match = re.fullmatch(r'(mi360|reolink-e1-zoom|ds-kd8003-ime1|dg-myq)-v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?', os.environ['VERSION'])
           if not match:
               raise SystemExit('Expected a model-specific semantic version tag')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
@@ -76,6 +76,8 @@ jobs:
           text = f"Binary and local image-builder bundle for {os.environ['MODEL']}.\n\n"
           text += "Includes SHA-256 checksums. Supply your own stock firmware and SSH public key locally.\n"
           text += "Supported hardware/base firmware is recorded in the bundle manifest. CI verifies builds; on-device qualification is separate.\n"
+          if os.environ['MODEL'] == 'dg-myq':
+              text += "\nDG-MYQ bench preview for T821-B0 with stock build 23.00.00.40. Live video and two-way audio through Home Assistant go2rtc were verified on one camera.\n"
           Path(os.environ['RUNNER_TEMP'], 'release-notes.md').write_text(text)
           PY
           gh release create "$VERSION" "$RUNNER_TEMP/release/$VERSION.tar.gz" "$RUNNER_TEMP/release/$VERSION.tar.gz.sha256" --draft --verify-tag --title "$VERSION" --notes-file "$RUNNER_TEMP/release-notes.md"

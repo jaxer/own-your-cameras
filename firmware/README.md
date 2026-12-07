@@ -9,6 +9,7 @@ needs, and how it is installed and recovered, is in that camera's guide.
 | Reolink E1 Zoom | [cameras/reolink-e1-zoom](cameras/reolink-e1-zoom/README.md) |
 | Xiaomi Mi 360 1080p | [cameras/mi360](cameras/mi360/README.md) |
 | Hikvision DS-KD8003-IME1 | [cameras/ds-kd8003-ime1](cameras/ds-kd8003-ime1/README.md) |
+| Digoo DG-MYQ (bring-up) | [cameras/dg-myq](cameras/dg-myq/README.md) |
 
 Start with your model's [root-access guide](../docs/devices/README.md). Keep original firmware and
 recovery backups private.

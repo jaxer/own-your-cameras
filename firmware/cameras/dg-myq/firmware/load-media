@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+verify() {
+    actual=$(/oyc/dg-myq-cam sha256 "$1") || return 1
+    if [ "$actual" != "$2" ]; then
+        printf 'Unexpected stock module %s\n' "$1" >&2
+        return 1
+    fi
+}
+
+verify /patch/lib/dsp.ko e7fdeb07e44c2c48e103e778fd46da17670785c39f32258e8601ebc2d871bb36
+verify /patch/lib/vo.ko d96f72e462a19d02db668b12c2702260da400a658ad2079ecb7ff12c05ae8d3d
+verify /patch/lib/vi.ko 83633b1cf5fb64697be5918e537d7647d49d4274372af9fa9b7b93ad29b25f97
+verify /patch/lib/isp.ko 7479a4d252e61903435fad714ecd5ae870203fb53672b31a1d5d06a166ff7ba1
+verify /patch/lib/hw_crypto.ko 6283b1a083a8b04aa9d9077274ebf0e1ada9a1281eb2ac48f0fe8f00243a056f
+verify /patch/lib/media.ko 0652d844b142d10336e504aad775b9566b000527a113960fe5927ac82ca25991
+verify /patch/lib/tv.ko 3e4f352efd7c8ef803629cc2256bda8ab80d95f045fd337be37cc07380893aab
+verify /npc/patch/jxh42.ko 8c6ec81f0c862e3e1cd65e79080ecdfafa39bdaa634531b4ca095dfc6bc538cd
+
+for name in dsp vo vi isp hw_crypto media tv; do
+    grep -q "^$name " /proc/modules || insmod "/patch/lib/$name.ko"
+done
+grep -q '^jxh42 ' /proc/modules || insmod /npc/patch/jxh42.ko
+
+device() {
+    path=/dev/$1
+    if [ ! -e "$path" ]; then
+        mknod "$path" -m 600 c "$2" "$3"
+    fi
+}
+
+device gk_video 248 0
+device gk_fw 248 1
+if verify /patch/lib/audio.ko 66d16c30ae71dbb0e1e01fe712ecb1c45fe48fb0de5fa90faf2b6349d57ff825 &&
+   { grep -q '^audio ' /proc/modules || insmod /patch/lib/audio.ko; }; then
+    device ai_dev 245 0 || printf 'OYC microphone device unavailable\n' >&2
+    device ao_dev 245 1 || printf 'OYC speaker device unavailable\n' >&2
+else
+    printf 'OYC audio module unavailable; starting video service\n' >&2
+fi

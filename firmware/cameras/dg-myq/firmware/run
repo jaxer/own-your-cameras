@@ -1,0 +1,76 @@
+#!/bin/sh
+# A failed update must leave maintenance SSH available.
+set -eu
+umask 077
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+config=/rom/oyc/service.env
+[ -d /rom/oyc ] && [ ! -L /rom/oyc ] && [ -O /rom/oyc ] &&
+[ -f "$config" ] && [ ! -L "$config" ] && [ -O "$config" ] || exit 0
+# Owner configuration, read from the root-owned ROM directory.
+set -a
+. "$config"
+set +a
+
+lease=/tmp/oyc-wifi/ready
+station=/tmp/oyc-wifi/station
+wait_for_station() {
+    # Startup can try the SD card, a queued change and the saved network.
+    for attempt in $(seq 1 120); do
+        if [ -f "$station" ] && [ -s "$lease" ]; then
+            return 0
+        fi
+        [ ! -f /tmp/oyc-wifi-finished ] || break
+        sleep 1
+    done
+    [ -f "$station" ] && [ -s "$lease" ]
+}
+
+prepare_media() {
+    case "$RTSP_PORT" in *[!0-9]*|'') return 1 ;; esac
+    [ "$RTSP_PORT" -gt 0 ] && [ "$RTSP_PORT" -le 65535 ] || return 1
+    [ -n "${RTSP_USERNAME:-}" ] && [ -n "${RTSP_PASSWORD:-}" ] || return 1
+    IFS= read -r address < "$lease" && /oyc/load-media || return 1
+    RTSP_ADDRESS=$address:$RTSP_PORT
+    export RTSP_ADDRESS
+}
+
+unset RTSP_ADDRESS
+[ -n "${MQTT_HOST:-}${RTSP_PORT:-}" ] || exit 0
+if ! wait_for_station; then
+    printf 'OYC camera services need a station lease\n' >&2
+    exit 0
+fi
+if [ -n "${RTSP_PORT:-}" ] && ! prepare_media; then
+    printf 'OYC media startup needs a port, credentials and stock drivers\n' >&2
+fi
+[ -n "${MQTT_HOST:-}${RTSP_ADDRESS:-}" ] || exit 0
+
+run_camera() {
+    "$1" && return 0
+    [ -n "${RTSP_ADDRESS:-}" ] && [ -n "${MQTT_HOST:-}" ] || return 1
+    printf 'OYC media service failed, starting MQTT diagnostics\n' >&2
+    (unset RTSP_ADDRESS; exec "$1")
+}
+
+state=/npc/oyc
+override=$state/current.gz
+if grep -q '^/dev/mtdblock5 /npc jffs2 ' /proc/mounts &&
+   [ -d "$state" ] && [ ! -L "$state" ] && [ -O "$state" ] &&
+   [ -f "$override" ] && [ ! -L "$override" ] && [ -O "$override" ]; then
+    work=$(mktemp -d /tmp/oyc-run.XXXXXX)
+    trap 'rm -rf "$work"' EXIT
+    if /oyc/payload "$override" "$work/dg-myq-cam"; then
+        printf 'OYC starting updated camera daemon\n'
+        run_camera "$work/dg-myq-cam" && exit 0
+        printf 'OYC updated daemon failed, starting fallback\n' >&2
+    fi
+    rm -rf "$work"
+    trap - EXIT
+fi
+if [ -n "${RTSP_ADDRESS:-}" ]; then
+    run_camera /oyc/dg-myq-cam
+    exit "$?"
+fi
+exec /oyc/dg-myq-cam

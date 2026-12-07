@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+
+camera=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$camera/../.."
+export CARGO_TARGET_ARMV5TE_UNKNOWN_LINUX_MUSLEABI_LINKER="$camera/scripts/zig-linker"
+# The vendor kernel on the ARM1176 board does not reliably handle unaligned copies.
+rust_source=$(rustc --print sysroot)/lib/rustlib/src/rust
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+# Panic locations are retained in the stripped release binary. Remap them and
+# preserve paths containing spaces with Cargo's argument separator.
+CARGO_ENCODED_RUSTFLAGS=$(
+    printf '%s\037' -C target-cpu=arm926ej-s -C target-feature=+crt-static -C link-self-contained=no \
+        "--remap-path-prefix=$rust_source=/rust" "--remap-path-prefix=$cargo_home=/cargo"
+    printf '%s' "--remap-path-prefix=$PWD=/firmware"
+)
+export CARGO_ENCODED_RUSTFLAGS
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=z
+export RUSTC_BOOTSTRAP=1
+python3 "$camera/scripts/build-xzdec.py" "${CARGO_TARGET_DIR:-target}/armv5te-unknown-linux-musleabi/release/xzminidec"
+exec cargo build --locked --release -p dg-myq-cam --target armv5te-unknown-linux-musleabi \
+    -Z build-std=std,panic_abort -Z build-std-features=

@@ -63,5 +63,35 @@ class ReleaseBoundary(unittest.TestCase):
             (root / 'manifest.json').write_text(json.dumps(record))
             with self.assertRaisesRegex(ValueError, 'Unsafe'): bundle_image.verify(root)
 
+    def test_dg_myq_fingerprints_exclude_mutable_partitions_and_require_the_stock_pair(self):
+        script = release.ROOT / 'firmware/cameras/dg-myq/scripts/flash_image.py'
+        spec = importlib.util.spec_from_file_location('dg_myq_flash_image', script)
+        flash = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(flash)
+
+        stock = bytearray(b'\xff') * flash.FLASH_SIZE
+        stock[:8] = b'GK7101xx'
+        board = flash.BOARD.ljust((len(flash.BOARD) + 3) & ~3, b' ')
+        stock[8:8 + len(board)] = flash.reverse_words(board)
+        layout = flash.PARTITIONS.ljust((len(flash.PARTITIONS) + 3) & ~3, b' ')
+        stock[flash.BOOT_END:flash.BOOT_END + len(layout)] = flash.reverse_words(layout)
+        kernel = b'kernel bytes'
+        stock[flash.BOOTENV_END:flash.BOOTENV_END + len(kernel)] = kernel
+        rootfs = bytearray(b'hsqs' + bytes(92))
+        rootfs[40:48] = len(rootfs).to_bytes(8, 'little')
+        stock[flash.ROOTFS_START:flash.ROOTFS_START + len(rootfs)] = flash.reverse_words(rootfs)
+        lock = dict(firmware='fixture', kernel_sha256=release.digest(kernel),
+                    rootfs_sha256=release.digest(rootfs))
+
+        stock[flash.ROOTFS_END] = 0
+        self.assertTrue(flash.qualified_rootfs(stock, lock).startswith(rootfs))
+        stock[flash.ROOTFS_START + 60] ^= 1
+        with self.assertRaisesRegex(ValueError, 'Stock rootfs'):
+            flash.qualified_rootfs(stock, lock)
+        stock[flash.ROOTFS_START + 60] ^= 1
+        stock[flash.BOOTENV_END + 4] ^= 1
+        with self.assertRaisesRegex(ValueError, 'Stock kernel'):
+            flash.qualified_rootfs(stock, lock)
+
 
 if __name__ == '__main__': unittest.main()

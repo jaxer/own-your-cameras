@@ -1,0 +1,63 @@
+#!/bin/sh
+set -eu
+umask 077
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+grep -q '^/dev/mtdblock5 /npc jffs2 ' /proc/mounts || fail 'APP partition is unavailable'
+state=/npc/oyc
+current=$state/current.gz
+[ ! -L "$state" ] && [ ! -L "$current" ] || fail 'Unexpected update storage path'
+mkdir -p "$state"
+[ -O "$state" ] || fail 'Update storage must be root-owned'
+chmod 700 "$state"
+if [ -e "$current" ] && { [ ! -f "$current" ] || [ ! -O "$current" ]; }; then
+    fail 'Unexpected current payload'
+fi
+exec 9>>"$state/lock"
+flock -n 9 || fail 'Another update is using APP storage'
+
+case "${1:-}" in
+    status)
+        [ "$#" = 1 ] || fail 'Usage: update status'
+        if [ -f "$current" ]; then /oyc/dg-myq-cam sha256 "$current"; else printf 'factory fallback\n'; fi
+        ;;
+    rollback)
+        [ "$#" = 1 ] || fail 'Usage: update rollback'
+        rm -f "$current"
+        sync
+        printf 'Fallback selected for next boot\n'
+        ;;
+    install|replace)
+        [ "$#" = 2 ] || fail 'Usage: update (install|replace) SHA256 < compressed-daemon'
+        expected=$2
+        case "$expected" in *[!0-9a-f]*|'') fail 'Expected lowercase SHA-256';; esac
+        [ "${#expected}" = 64 ] || fail 'Expected lowercase SHA-256'
+        work=$(mktemp -d /tmp/oyc-update.XXXXXX)
+        trap 'rm -rf "$work"; if [ -n "${staged:-}" ]; then rm -f "$staged"; fi' EXIT
+        trap 'exit 1' HUP INT TERM
+        download=$work/payload
+        (ulimit -f 704; cat > "$download") || fail 'Payload exceeds the 352 KiB upload limit'
+        actual=$(/oyc/dg-myq-cam sha256 "$download")
+        [ "$actual" = "$expected" ] || fail 'Payload digest mismatch'
+        # BusyBox timeout can leave a watchdog child alive after the self-check exits.
+        /oyc/payload "$download" "$work/dg-myq-cam" 9>&- || fail 'Camera daemon self-check failed'
+        # A previous power loss may have left unselected staging files behind.
+        rm -f "$state"/staged.??????
+        if [ "$1" = replace ] && [ -f "$current" ]; then
+            # Keep the immutable rootfs daemon bootable if power fails before the rename.
+            rm -f "$current"
+            sync
+        fi
+        staged=$(mktemp "$state/staged.XXXXXX")
+        cat "$download" > "$staged"
+        actual=$(/oyc/dg-myq-cam sha256 "$staged")
+        [ "$actual" = "$expected" ] || fail 'Stored payload digest mismatch'
+        sync
+        mv -f "$staged" "$current"
+        sync
+        printf 'Update selected for next boot\n'
+        ;;
+    *) fail 'Usage: update (status|rollback|install SHA256|replace SHA256)';;
+esac

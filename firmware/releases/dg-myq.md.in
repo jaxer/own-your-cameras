@@ -1,0 +1,31 @@
+# Digoo DG-MYQ preview
+
+For the T821-B0 board with GK7102, JXH42, RTL8188FTV and stock build `23.00.00.40`.
+Live H.264 video, two-way G.711 audio and ONVIF JPEG snapshots were tested on
+the physical camera. The Home Assistant go2rtc setup was verified with live
+video and acoustic checks in both directions.
+
+Install Python 3.12+ and both `mksquashfs` and `unsquashfs` from SquashFS tools 4.7.5.
+Use the [SPI backup guide](source/docs/devices/dg-myq/README.md#back-up-the-spi-flash)
+to make and verify a programmer-format backup. Record its SHA-256 with
+`shasum -a 256 "$OWNER_DATA_DIR/stock-first.bin"`.
+
+```sh
+umask 077
+python3 build-image.py --original-dump "$OWNER_DATA_DIR/stock-first.bin" \
+  --expected-original-sha256 "$STOCK_SHA256" \
+  --authorized-key "$AUTHORIZED_KEY_FILE" \
+  --recovery-config "$OWNER_DATA_DIR/recovery.json" \
+  --output "$OWNER_DATA_DIR/dg-myq-install.bin"
+```
+
+The owner supplies an Ed25519 public key. See the [recovery configuration](source/firmware/cameras/dg-myq/INSTALL.md#build-the-private-image)
+for the private `recovery.json` fields. Omit `--recovery-config` for a console- or microSD-only first installation.
+The builder checks the bundle, the backup checksum, and the stock kernel and SquashFS
+fingerprints for this firmware build. It replaces only `0x1e0000` through `0x4fffff`
+in the output image. Keep the output and the original backup private.
+
+Follow the [bench install and recovery steps](source/firmware/cameras/dg-myq/INSTALL.md#bench-install-and-recovery)
+and [local Wi-Fi setup](source/firmware/cameras/dg-myq/INSTALL.md#set-up-or-change-wi-fi).
+To rebuild the binaries, use a full [Own Your Cameras checkout](https://github.com/jaxer/own-your-cameras)
+at the revision in `source/SOURCE_REVISION` and follow its host development guide.

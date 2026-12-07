@@ -23,8 +23,8 @@ const SESSION_TIMEOUT_S: u64 = 60;
 /// Connection and worker-stack policy is independent for each listener.
 #[derive(Clone, Copy, Debug)]
 pub struct ServerLimits {
-    connections: usize,
-    thread_stack_bytes: Option<usize>,
+    pub connections: usize,
+    pub thread_stack_bytes: Option<usize>,
 }
 impl ServerLimits {
     pub const REOLINK: Self = Self {
@@ -80,7 +80,7 @@ pub struct StreamPath {
     /// `main`, `main_pcmu`…
     pub path: String,
     pub video: Arc<Hub>,
-    /// Absent until the hardware is ready, or when audio is disabled.
+    /// Absent when audio is disabled. Advertised once the hub is available.
     pub audio: Option<Arc<AudioHub>>,
     /// Offered only when [`Config::talk`] is present and the client requires the ONVIF backchannel.
     pub backchannel: Backchannel,
@@ -678,10 +678,10 @@ fn handle(
             };
             let base = format!("{}/", req.uri.trim_end_matches('/'));
             let mut body = sdp(&params, &base);
-            if let Some(audio) = &stream.audio {
+            if let Some(audio) = stream.audio.as_ref().filter(|audio| audio.is_available()) {
                 body.push_str(&crate::microphone::sdp_for(audio.format()));
             }
-            if cfg.talk.is_some()
+            if cfg.talk.as_ref().is_some_and(|talk| talk.is_available())
                 && req.header("Require").is_some_and(|v| {
                     v.split(',')
                         .any(|v| v.trim() == "www.onvif.org/ver20/backchannel")
@@ -709,14 +709,17 @@ fn handle(
             let track = req.path().split_once("/trackID=").map_or("0", |(_, t)| t);
             let media = match track {
                 "0" => Media::Video(Arc::clone(&stream.video)),
+                // Honor a track that the client learned about before an audio restart.
                 "1" => match &stream.audio {
                     Some(audio) => Media::Audio(Arc::clone(audio)),
                     None => return (Response::new(404), false),
                 },
-                "2" if *backchannel => match cfg.talk.as_ref().and_then(|t| t.claim()) {
-                    Some(input) => Media::Talk(Box::new(input)),
-                    None => return (Response::new(453), false),
-                },
+                "2" if *backchannel && stream.backchannel != Backchannel::Off => {
+                    match cfg.talk.as_ref().and_then(|t| t.claim()) {
+                        Some(input) => Media::Talk(Box::new(input)),
+                        None => return (Response::new(453), false),
+                    }
+                }
                 _ => return (Response::new(404), false),
             };
             let Some(transport) = req.header("Transport").and_then(parse_transport) else {

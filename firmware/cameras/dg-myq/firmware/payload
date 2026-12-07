@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+/oyc/dg-myq-cam unpack "$1" "$2"
+timeout -t 10 "$2" check

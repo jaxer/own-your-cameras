@@ -1,7 +1,7 @@
 # Find your model
 
-The guides describe the versions tested in October 2026. Match the platform and
-hardware revision as well as the model name; similar names can need different firmware.
+Match the platform and hardware revision as well as the model name. Similar names can
+need different firmware.
 
 | Model | What you can learn | Tested firmware |
 |---|---|---|
@@ -11,6 +11,7 @@ hardware revision as well as the model name; similar names can need different fi
 | [DS-KH9510-WTE1](ds-kh9510-wte1/README.md) | Root SSH, helper build/install, hardware and Android application notes | V2.2.28 build 230613 |
 | [Reolink E1 Zoom](reolink-e1-zoom/README.md) | Stock-derived key-only root SSH, rootfs builder, flash and NAND backup procedure | `IPC_566SD664M5MP`, v3.1.0.4417_2412122178 |
 | [Mi 360° Camera (1080p)](mi-360/README.md) | Key-only root SSH image builder, SPI programmer setup and A/B boot limits | MJSXJ10CM, `4.3.4_0376`, T31 / SC2336 |
+| [Digoo DG-MYQ](dg-myq/README.md) | SPI backup, stock layout and firmware bring-up | `T821-B0 / 170220`, `23.00.00.40` (QEMU) |
 
 Each model directory contains its overview and device-specific guides.
 G3/G5 share the [root-access](../shared/root-access.md) and

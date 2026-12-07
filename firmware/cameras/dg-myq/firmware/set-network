@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+umask 077
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+[ "$#" = 1 ] || { printf 'Usage: set-network SHA256 < oyc-network.conf\n' >&2; exit 1; }
+case "$1" in *[!0-9a-f]*|'') exit 1 ;; esac
+[ "${#1}" = 64 ] || exit 1
+grep -q '^/dev/mtdblock4 /rom jffs2 ' /proc/mounts || exit 1
+[ -d /rom/oyc ] && [ -O /rom/oyc ] && [ ! -L /rom/oyc ] || exit 1
+
+staged=$(mktemp /rom/oyc/network.XXXXXX)
+trap 'rm -f "$staged"' EXIT
+(ulimit -f 16 && cat > "$staged")
+[ "$(wc -c < "$staged")" -le 8192 ] || exit 1
+[ "$(grep -c '^---$' "$staged")" = 1 ] || exit 1
+[ "$(/oyc/dg-myq-cam sha256 "$staged")" = "$1" ] ||
+    { printf 'Network configuration digest mismatch\n' >&2; exit 1; }
+sync
+mv -f "$staged" /rom/oyc/network.pending
+sync
+printf 'Network configuration queued for trial on next boot\n'

@@ -115,6 +115,7 @@ const LATE: Duration = Duration::from_millis(60);
 /// Pure mixing state: no clock reads, no I/O. Samples are full-scale `f32` after each talker's gain.
 pub struct Mixer {
     talkers: [Option<Fifo>; MAX_TALKERS],
+    available: bool,
     next_tick: Option<Instant>,
     limiter: Limiter,
     output_gain: f32,
@@ -152,6 +153,7 @@ impl Mixer {
         let ms = rate as usize / 1000;
         Self {
             talkers: Default::default(),
+            available: true,
             next_tick: None,
             limiter: Limiter::new(rate),
             output_gain: 1.0,
@@ -250,6 +252,9 @@ impl Mixer {
     }
 
     pub fn push_at(&mut self, slot: usize, samples: &[f32], now: Instant) {
+        if !self.available {
+            return;
+        }
         let prebuffer = match self.talkers.get(slot) {
             Some(Some(fifo)) => self.prebuffer_of(&Fifo {
                 largest: fifo.largest.max(samples.len()),
@@ -400,7 +405,7 @@ fn fade(block: &mut [f32], len: usize, out: bool) {
 
 /// Speaker input shared by both RTSP paths.
 pub struct Talkback {
-    decoders: Decoders,
+    decoders: Option<Decoders>,
     rate: u32,
     /// Corner of each talker's high-pass filter ahead of its gain control, 0 for none.
     high_pass_hz: u32,
@@ -481,12 +486,12 @@ impl Sequence {
 /// One talker's decoders, chosen per packet by payload type. PCMU is decoded and interpolated from
 /// 8 kHz to the speaker rate; a speaker rate that is no multiple of 8 kHz plays no PCMU.
 struct TalkDecoder {
-    opus: Box<dyn OpusDecode>,
+    opus: Option<Box<dyn OpusDecode>>,
     pcmu: Option<crate::resample::Interpolator>,
 }
 
 impl TalkDecoder {
-    fn new(opus: Box<dyn OpusDecode>, rate: u32) -> Self {
+    fn new(opus: Option<Box<dyn OpusDecode>>, rate: u32) -> Self {
         Self {
             opus,
             pcmu: crate::resample::Interpolator::new(rate),
@@ -495,7 +500,7 @@ impl TalkDecoder {
 
     fn decode(&mut self, codec: Codec, payload: &[u8]) -> Option<Vec<i16>> {
         match codec {
-            Codec::Opus => self.opus.decode(payload),
+            Codec::Opus => self.opus.as_mut()?.decode(payload),
             Codec::Pcmu => {
                 let linear: Vec<i16> = payload
                     .iter()
@@ -516,6 +521,15 @@ impl Talkback {
     /// As [`Talkback::new`], with every talker high-passed at `high_pass_hz` before its gain control
     /// (see [`super::highpass`]); 0 means no filter.
     pub fn with_high_pass(decoders: Decoders, rate: u32, high_pass_hz: u32) -> Arc<Self> {
+        Self::with_codecs(Some(decoders), rate, high_pass_hz)
+    }
+
+    /// Native 8 kHz speaker path for a listener offering only G.711 µ-law.
+    pub fn pcmu_only() -> Arc<Self> {
+        Self::with_codecs(None, crate::resample::PCMU_RATE, 0)
+    }
+
+    fn with_codecs(decoders: Option<Decoders>, rate: u32, high_pass_hz: u32) -> Arc<Self> {
         Arc::new(Self {
             decoders,
             rate,
@@ -528,12 +542,37 @@ impl Talkback {
         self.mixer.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `None` when [`MAX_TALKERS`] sessions already talk or no decoder can be created.
+    pub fn is_available(&self) -> bool {
+        self.mixer().available
+    }
+
+    /// Hold current slots across a speaker restart, dropping audio sent
+    /// before or during the interruption.
+    pub fn set_available(&self, available: bool) {
+        let mut mixer = self.mixer();
+        mixer.available = available;
+        if !available {
+            mixer.next_tick = None;
+            for fifo in mixer.talkers.iter_mut().flatten() {
+                fifo.samples.clear();
+                fifo.playing = false;
+                fifo.last_push = None;
+            }
+            mixer.free_drained();
+        }
+    }
+
+    /// `None` when the slots are full or no decoder can be created.
     pub fn claim(self: &Arc<Self>) -> Option<TalkLease> {
         let slot = self.mixer().claim()?;
-        let Some(decoder) = (self.decoders)() else {
-            let _ = self.mixer().release(slot);
-            return None;
+        let decoder = if let Some(make_decoder) = &self.decoders {
+            let Some(decoder) = make_decoder() else {
+                let _ = self.mixer().release(slot);
+                return None;
+            };
+            Some(decoder)
+        } else {
+            None
         };
         Some(TalkLease {
             talk: Arc::clone(self),
@@ -655,12 +694,15 @@ impl TalkLease {
             return;
         }
         for i in 0..lost {
+            let Some(decoder) = &mut self.decoder.opus else {
+                return;
+            };
             let copy = (i + 1 == lost)
-                .then(|| self.decoder.opus.recover(next, frame))
+                .then(|| decoder.recover(next, frame))
                 .flatten();
             let recovered = copy.is_some();
             let Some(pcm) = copy
-                .or_else(|| self.decoder.opus.conceal(frame))
+                .or_else(|| decoder.conceal(frame))
                 .filter(|pcm| pcm.len() == frame)
             else {
                 return;
@@ -1194,6 +1236,43 @@ mod tests {
         lease.push_rtp(&rtp(4, 1));
         assert_eq!(buffered(&talk, &lease).len(), 3);
         assert_eq!((lease.loss.lost, lease.loss.concealed), (2, 0));
+    }
+
+    #[test]
+    fn a_native_pcmu_speaker_accepts_pcmu_without_an_opus_decoder() {
+        let talk = Talkback::pcmu_only();
+        let mut lease = talk.claim().unwrap();
+        lease.push_rtp(&rtp(0, 1));
+        assert_eq!(lease.loss.decode_failed, 1);
+        let mut packet = vec![0x80, 0, 0, 1, 0, 0, 0, 1, 1, 2, 3, 4];
+        packet.extend([0xb0; 320]);
+        lease.push_rtp(&packet);
+        let pcm = talk
+            .next_pcm(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(pcm.len(), 160);
+        assert!(pcm.iter().any(|&sample| sample != 0));
+    }
+
+    #[test]
+    fn speaker_recovery_plays_fresh_pcm_without_replaying_queued_speech() {
+        let talk = Talkback::pcmu_only();
+        let mut lease = talk.claim().unwrap();
+        let pcmu = |seq| {
+            let mut packet = vec![0x80, 0, 0, seq, 0, 0, 0, seq, 1, 2, 3, 4];
+            packet.extend([0xb0; 320]);
+            packet
+        };
+        lease.push_rtp(&pcmu(0));
+        talk.set_available(false);
+        lease.push_rtp(&pcmu(1));
+        talk.set_available(true);
+        let now = Instant::now() + ms(1000);
+        assert!(talk.next_pcm(now).is_none());
+
+        lease.push_rtp(&pcmu(2));
+        let pcm = talk.next_pcm(now + ms(20)).unwrap();
+        assert!(pcm.iter().any(|&sample| sample != 0));
     }
 
     #[test]

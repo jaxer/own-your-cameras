@@ -1,6 +1,7 @@
 //! Microphone fan-out at the RTSP boundary: one encoded packet stream shared by every listener.
 
 use crate::microphone::Format;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -10,9 +11,9 @@ pub struct AudioFrame {
 }
 
 /// One microphone capture shared by both RTSP paths; at most 16 blocks (320 ms of Opus) queued per viewer.
-#[derive(Default)]
 pub struct AudioHub {
     format: Format,
+    available: AtomicBool,
     subs: Mutex<Vec<AudioSub>>,
 }
 
@@ -35,6 +36,16 @@ impl AudioViewer {
     }
 }
 
+impl Default for AudioHub {
+    fn default() -> Self {
+        Self {
+            format: Format::default(),
+            available: AtomicBool::new(true),
+            subs: Mutex::default(),
+        }
+    }
+}
+
 impl AudioHub {
     /// An Opus 48 kHz microphone.
     pub fn new() -> Arc<Self> {
@@ -43,11 +54,20 @@ impl AudioHub {
     pub fn with_format(format: Format) -> Arc<Self> {
         Arc::new(Self {
             format,
-            subs: Mutex::default(),
+            ..Self::default()
         })
     }
     pub fn format(&self) -> Format {
         self.format
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.available.load(Ordering::Relaxed)
+    }
+
+    /// Advertise this track only while its capture source is ready.
+    pub fn set_available(&self, available: bool) {
+        self.available.store(available, Ordering::Relaxed);
     }
     /// Current microphone viewers, including ones waiting for their first frame.
     pub fn viewers(&self) -> usize {

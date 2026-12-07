@@ -1,0 +1,5 @@
+{
+  "firmware": "23.00.00.40",
+  "kernel_sha256": "064ff97f6935a1eb1d0ba52fdb93e90a1893f48e5d751d371a09615d8821dff8",
+  "rootfs_sha256": "08ac838da4f7dae5568d6e5aeb0f136e31fdd2bbaa13adc2f0b5d9458cd00554"
+}

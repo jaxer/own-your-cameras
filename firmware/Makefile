@@ -1,9 +1,10 @@
 PYTHON ?= python3
+DG_MYQ := cameras/dg-myq
 MI360 := cameras/mi360
 REOLINK := cameras/reolink-e1-zoom
 DS_KD8003_IME1 := cameras/ds-kd8003-ime1
 SDK_HEADERS := $(abspath $(MI360)/sdk)
-.PHONY: headers fast area gate build-mi360 build-reolink build-ds-kd8003-ime1
+.PHONY: headers fast area gate build-dg-myq build-mi360 build-reolink build-ds-kd8003-ime1
 headers:
 	$(PYTHON) $(MI360)/scripts/headers.py --out "$(SDK_HEADERS)"
 fast: headers
@@ -39,3 +40,6 @@ build-reolink:
 	$(MAKE) -C $(REOLINK) build
 build-ds-kd8003-ime1:
 	cd $(DS_KD8003_IME1) && scripts/build-arm
+
+build-dg-myq:
+	$(DG_MYQ)/scripts/build-arm

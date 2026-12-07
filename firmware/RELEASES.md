@@ -56,6 +56,7 @@ make gate
 python3 firmware/scripts/release.py mi360 --version mi360-v0.1.0 --output /path/to/releases
 python3 firmware/scripts/release.py reolink-e1-zoom --version reolink-e1-zoom-v0.1.0 --output /path/to/releases
 python3 firmware/scripts/release.py ds-kd8003-ime1 --version ds-kd8003-ime1-v0.1.0 --output /path/to/releases
+python3 firmware/scripts/release.py dg-myq --version dg-myq-v0.1.0-preview --output /path/to/releases
 ```
 
 The release command builds the native application and static helpers, fetches the hash-pinned Dropbear
@@ -65,13 +66,13 @@ live with each camera. No vendor library files or header downloads are involved.
 
 `.github/workflows/firmware.yml` runs the host gate and the native builds on source changes.
 `.github/workflows/firmware-release.yml` runs the gate and builds the selected bundle for a pushed
-`MODEL-vMAJOR.MINOR.PATCH` tag (`mi360`, `reolink-e1-zoom` or `ds-kd8003-ime1`). It attaches all assets to a
+`MODEL-vMAJOR.MINOR.PATCH` tag (`mi360`, `reolink-e1-zoom`, `ds-kd8003-ime1`, or `dg-myq`). It attaches all assets to a
 draft, then publishes the release. A `-SUFFIX` tag produces a prerelease. Releases are model-specific,
 so they do not set a repository-wide latest release. Manual runs build preview artifacts only.
 
 ### Publish a release
 
-`MODEL` is `mi360`, `reolink-e1-zoom` or `ds-kd8003-ime1`. `PREV` is that model's latest tag
+`MODEL` is `mi360`, `reolink-e1-zoom`, `ds-kd8003-ime1`, or `dg-myq`. `PREV` is that model's latest tag
 (`git tag --list 'MODEL-v*' --sort=-v:refname | head -1`), `NEW` the next version (`MODEL-vX.Y.Z`, or
 `MODEL-vX.Y.Z-SUFFIX` for a prerelease).
 
@@ -106,3 +107,12 @@ installation/media/control evidence separate from the release's model/source/bui
 Only the original non-B panel on stock V2.2.62 build 230204 is supported. The bundle has an installer
 instead of an image builder: `python3 install.py` reads the panel's own firmware, so no stock download is
 needed. Follow its `INSTALL.md`.
+
+## Digoo DG-MYQ
+
+The preview targets the T821-B0 board with GK7102, JXH42 and stock build `23.00.00.40`.
+It uses the original bootloader, kernel and drivers from your verified SPI backup.
+For private image assembly and bench validation, follow the bundle's `INSTALL.md`.
+Live video and two-way audio through Home Assistant go2rtc were verified on
+one T821-B0 camera.
+Use a `-preview` tag for a bench build while hardware verification is pending.

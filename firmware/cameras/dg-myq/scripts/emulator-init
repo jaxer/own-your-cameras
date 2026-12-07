@@ -1,0 +1,12 @@
+#!/bin/busybox sh
+
+if /bin/busybox mount -t proc proc /proc && /sbin/dg-myq-cam check; then
+    printf 'DG-MYQ emulator boot check complete\n'
+else
+    printf 'DG-MYQ emulator boot check failed\n' >&2
+fi
+
+/bin/busybox poweroff -f
+while true; do
+    /bin/busybox sleep 3600
+done

@@ -532,6 +532,9 @@ fn route(
 ) -> HttpResponse {
     let path = req.target.split('?').next().unwrap_or_default();
     if path == "/snapshot.jpg" {
+        if !server.camera.supports_snapshot() {
+            return HttpResponse::plain(404);
+        }
         if req.method != "GET" {
             return HttpResponse::plain(405);
         }

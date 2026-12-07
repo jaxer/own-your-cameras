@@ -142,11 +142,19 @@ pub trait OnvifCamera: Send + Sync {
     fn identity(&self) -> &DeviceIdentity;
     /// `main` first; its resolution is the video source's.
     fn profiles(&self) -> Vec<MediaProfile>;
+    /// Frame rate of the video source. A decimating encoder can report its input rate here.
+    fn video_source_fps(&self, main: &MediaProfile) -> u32 {
+        main.video.fps
+    }
     /// A speaker that takes the RTSP backchannel.
     fn audio_output(&self) -> bool;
     fn ptz(&self) -> Option<&dyn PtzPort>;
     /// `tns1:Device/Trigger/DigitalInput` input tokens (`call_button`, `door`…); empty when none.
     fn digital_inputs(&self) -> &[&'static str];
+    /// Whether this camera has a JPEG snapshot source.
+    fn supports_snapshot(&self) -> bool {
+        true
+    }
     /// One hardware JPEG of the main stream, finished before `deadline`.
     fn snapshot(&self, deadline: Instant) -> Result<Vec<u8>, SnapshotError>;
 }

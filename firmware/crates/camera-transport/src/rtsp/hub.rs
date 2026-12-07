@@ -28,10 +28,10 @@ const PARAM_BYTES: usize = 4096;
 /// Admission limits are per hub, never workspace-wide Cargo features.
 #[derive(Clone, Copy, Debug)]
 pub struct VideoLimits {
-    max_au_bytes: usize,
-    retained_bytes: usize,
-    queue: usize,
-    max_nals: usize,
+    pub max_au_bytes: usize,
+    pub retained_bytes: usize,
+    pub queue: usize,
+    pub max_nals: usize,
 }
 impl VideoLimits {
     pub const fn max_au_bytes(self) -> usize {
@@ -134,6 +134,18 @@ fn nal_of(data: &[u8], ty: u8) -> Option<Vec<u8>> {
 impl Hub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub fn with_limits(limits: VideoLimits) -> Arc<Self> {
+        Self::with_budget(limits, Arc::new(AtomicUsize::new(0)))
+    }
+
+    fn with_budget(limits: VideoLimits, retained: Arc<AtomicUsize>) -> Arc<Self> {
+        Arc::new(Self {
+            limits,
+            retained,
+            ..Self::default()
+        })
     }
 
     /// Publishes one access unit. SPS/PPS are remembered; a key frame that arrives without them gets them
@@ -290,6 +302,16 @@ impl Hub {
             .filter(|s| s.viewer.strong_count() != 0)
             .count()
     }
+
+    /// Whether a live viewer is waiting for a key frame to start or resume decoding.
+    pub fn awaiting_keyframe(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subs
+            .iter()
+            .any(|s| s.need_key && s.viewer.strong_count() != 0)
+    }
 }
 
 /// The camera's two video streams, so callers say "main"/"sub" instead of indexing: pipeline stream `0` is
@@ -307,16 +329,8 @@ impl VideoHubs {
     pub fn with_limits(limits: VideoLimits) -> Self {
         let retained = Arc::new(AtomicUsize::new(0));
         Self {
-            main: Arc::new(Hub {
-                limits,
-                retained: Arc::clone(&retained),
-                ..Hub::default()
-            }),
-            sub: Arc::new(Hub {
-                limits,
-                retained,
-                ..Hub::default()
-            }),
+            main: Hub::with_budget(limits, Arc::clone(&retained)),
+            sub: Hub::with_budget(limits, retained),
         }
     }
 
@@ -421,11 +435,17 @@ mod tests {
     #[test]
     fn viewer_starts_at_a_key_frame_and_shares_the_allocation() {
         let hub = Hub::new();
+        assert!(!hub.awaiting_keyframe());
         let v = hub.subscribe();
+        assert!(hub.awaiting_keyframe());
         hub.publish(false, 0, vec![0, 0, 0, 1, 0x41, 9]);
         assert!(v.next(T).unwrap().is_none());
         hub.publish(true, 1, idr());
+        assert!(!hub.awaiting_keyframe());
+        drop(hub.subscribe());
+        assert!(!hub.awaiting_keyframe());
         let w = hub.subscribe();
+        assert!(hub.awaiting_keyframe());
         hub.publish(true, 2, idr());
         let a = v.next(T).unwrap().unwrap();
         assert_eq!(a.pts_us, 1);
@@ -464,6 +484,7 @@ mod tests {
         for i in 1..=QUEUE as u64 + 5 {
             hub.publish(false, i, vec![0, 0, 0, 1, 0x41, 1]);
         }
+        assert!(hub.awaiting_keyframe());
         hub.publish(true, 100, idr());
         let mut pts = Vec::new();
         while let Some(f) = v.try_next().unwrap() {
@@ -475,6 +496,7 @@ mod tests {
         assert!(v.try_next().unwrap().is_none(), "waits for a key frame");
         hub.publish(true, 102, idr());
         assert_eq!(v.try_next().unwrap().unwrap().pts_us, 102);
+        assert!(!hub.awaiting_keyframe());
     }
 
     #[test]

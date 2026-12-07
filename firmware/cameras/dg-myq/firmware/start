@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+umask 077
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+grep -q '^/dev/mtdblock4 /rom jffs2 ' /proc/mounts || exit 1
+state=/rom/oyc
+key=$state/host-ed25519
+[ ! -L "$state" ] && [ ! -L "$key" ] || exit 1
+mkdir -p "$state"
+[ -O "$state" ] || exit 1
+chmod 700 "$state"
+if [ -e "$key" ]; then
+    [ -f "$key" ] && [ -O "$key" ] && [ -s "$key" ] || exit 1
+else
+    temporary=$(mktemp -d "$state/key.XXXXXX")
+    trap 'rm -rf "$temporary"' EXIT
+    /oyc/dropbearmulti dropbearkey -t ed25519 -f "$temporary/host-ed25519" >/dev/null
+    sync
+    mv -f "$temporary/host-ed25519" "$key"
+    sync
+    rm -rf "$temporary"
+    trap - EXIT
+fi
+# No updater can be running during boot. Discard incomplete previous writes.
+if grep -q '^/dev/mtdblock5 /npc jffs2 ' /proc/mounts &&
+   [ -d /npc/oyc ] && [ ! -L /npc/oyc ] && [ -O /npc/oyc ]; then
+    rm -f /npc/oyc/staged.* || :
+fi
+/oyc/dropbearmulti dropbear -s -j -k -D /oyc -r "$key" -p 2222 -P /tmp/oyc-dropbear.pid
+printf 'OYC maintenance SSH ready\n'
+exec /oyc/run

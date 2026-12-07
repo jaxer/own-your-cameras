@@ -1,0 +1,104 @@
+#!/bin/sh
+set -eu
+umask 077
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+work=/tmp/oyc-wifi
+network=/rom/oyc/network.conf
+pending=/rom/oyc/network.pending
+trial=/rom/oyc/network.trial
+
+copy_config() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    (ulimit -f 16 && cat "$1" > "$work/network.conf") || return 1
+    [ "$(wc -c < "$work/network.conf")" -le 8192 ] || return 1
+    [ "$(grep -c '^---$' "$work/network.conf")" = 1 ] || return 1
+    sed '/^---$/,$d' "$work/network.conf" > "$work/hosts" || return 1
+    sed '1,/^---$/d' "$work/network.conf" > "$work/wpa.conf" || return 1
+    [ -s "$work/hosts" ] && [ -s "$work/wpa.conf" ]
+}
+
+join_station() {
+    rm -f "$work/network.conf"
+    # A previous attempt can leave host routes or a partial lease behind.
+    ifconfig wlan0 down && ip route flush dev wlan0 && ifconfig wlan0 0.0.0.0 up || return 1
+    if ! /patch/bin/wpa_supplicant -B -P "$work/wpa.pid" -Dwext -iwlan0 -c "$work/wpa.conf"; then
+        rm -f "$work/wpa.conf"
+        return 1
+    fi
+    rm -f "$work/wpa.conf"
+    udhcpc -f -i wlan0 -p "$work/dhcp.pid" -o -s /oyc/lease </dev/null &
+    dhcp=$!
+    for attempt in $(seq 1 30); do
+        [ ! -s "$work/ready" ] || break
+        sleep 1
+    done
+    [ ! -s "$work/ready" ] || return 0
+    kill "$dhcp" 2>/dev/null || :
+    wait "$dhcp" 2>/dev/null || :
+    if [ -s "$work/wpa.pid" ]; then
+        wpa=$(cat "$work/wpa.pid")
+        kill "$wpa" 2>/dev/null || :
+        # Let the old supplicant release wlan0 before starting another.
+        for attempt in 1 2 3; do
+            kill -0 "$wpa" 2>/dev/null || break
+            sleep 1
+        done
+    fi
+    rm -f "$work/ready" "$work/wpa.pid" "$work/dhcp.pid"
+    return 1
+}
+
+station() {
+    if [ -b /dev/mmcblk0p1 ]; then
+        mkdir "$work/card" || return 1
+        if mount -t vfat -o ro,nodev,nosuid,noexec /dev/mmcblk0p1 "$work/card"; then
+            if copy_config "$work/card/oyc-network.conf"; then
+                umount "$work/card" || return 1
+                join_station && return 0
+            else
+                umount "$work/card" || return 1
+            fi
+        fi
+    fi
+
+    # Claim the queued file so a later SSH upload remains queued for the next boot.
+    if [ -f "$pending" ] && [ -O "$pending" ] && [ ! -L "$pending" ]; then
+        mv -f "$pending" "$trial" || return 1
+    fi
+    if [ -f "$trial" ] && [ -O "$trial" ] && [ ! -L "$trial" ]; then
+        if copy_config "$trial" && join_station; then
+            if mv -f "$trial" "$network" && sync; then
+                printf 'OYC station Wi-Fi change saved\n'
+            else
+                printf 'OYC station Wi-Fi change could not be saved\n' >&2
+            fi
+            return 0
+        fi
+        rm -f "$trial"
+        sync
+        printf 'OYC station Wi-Fi trial failed; trying saved network\n' >&2
+    fi
+    [ -O "$network" ] && copy_config "$network" && join_station
+}
+
+mkdir "$work"
+insmod /patch/lib/8188fu.ko
+for attempt in $(seq 1 10); do
+    [ ! -d /sys/class/net/wlan0 ] || break
+    sleep 1
+done
+ifconfig wlan0 up
+if station; then
+    : > "$work/station"
+    printf 'OYC station Wi-Fi ready\n'
+    exit 0
+fi
+
+rm -f "$work/network.conf" "$work/wpa.conf"
+ifconfig wlan0 down
+ip route flush dev wlan0
+if [ -f /oyc/recovery-ap.conf ]; then
+    /oyc/recovery
+fi

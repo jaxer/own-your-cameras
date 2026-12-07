@@ -170,9 +170,9 @@ fn device_service_capabilities() -> String {
         .to_string()
 }
 
-fn media_service_capabilities(profiles: usize) -> String {
+fn media_service_capabilities(profiles: usize, snapshot: bool) -> String {
     format!(
-        "<trt:Capabilities SnapshotUri=\"true\" Rotation=\"false\" VideoSourceMode=\"false\" OSD=\"false\" EXICompression=\"false\"><trt:ProfileCapabilities MaximumNumberOfProfiles=\"{profiles}\"/><trt:StreamingCapabilities RTPMulticast=\"false\" RTP_TCP=\"true\" RTP_RTSP_TCP=\"true\" NonAggregateControl=\"false\" NoRTSPStreaming=\"false\"/></trt:Capabilities>"
+        "<trt:Capabilities SnapshotUri=\"{snapshot}\" Rotation=\"false\" VideoSourceMode=\"false\" OSD=\"false\" EXICompression=\"false\"><trt:ProfileCapabilities MaximumNumberOfProfiles=\"{profiles}\"/><trt:StreamingCapabilities RTPMulticast=\"false\" RTP_TCP=\"true\" RTP_RTSP_TCP=\"true\" NonAggregateControl=\"false\" NoRTSPStreaming=\"false\"/></trt:Capabilities>"
     )
 }
 
@@ -334,7 +334,7 @@ fn device(req: &Request, ctx: &Context) -> Reply {
                     let caps = if with_caps {
                         let c = match prefix {
                             "tds" => device_service_capabilities(),
-                            "trt" => media_service_capabilities(profiles),
+                            "trt" => media_service_capabilities(profiles, ctx.camera.supports_snapshot()),
                             "tptz" => ptz_service_capabilities(),
                             "tmd" => device_io_service_capabilities(ctx),
                             _ => event_service_capabilities(),
@@ -490,10 +490,13 @@ fn video_encoder_token(p: &MediaProfile) -> String {
 }
 
 fn source_size(ctx: &Context) -> (u32, u32, u32) {
-    ctx.camera
-        .profiles()
-        .first()
-        .map_or((0, 0, 0), |p| (p.video.width, p.video.height, p.video.fps))
+    ctx.camera.profiles().first().map_or((0, 0, 0), |p| {
+        (
+            p.video.width,
+            p.video.height,
+            ctx.camera.video_source_fps(p),
+        )
+    })
 }
 
 fn video_source_config(ctx: &Context, element: &str, uses: usize) -> String {
@@ -706,6 +709,8 @@ fn media(req: &Request, ctx: &Context) -> Reply {
     let reply = |inner: String| response(action, "trt", inner);
     let profiles = ctx.camera.profiles();
     let uses = profiles.len();
+    let audio_uses = profiles.iter().filter(|profile| profile.audio).count();
+    let has_speaker = ctx.camera.audio_output();
     let (w, h, fps) = source_size(ctx);
     let config_token = req
         .body
@@ -713,7 +718,10 @@ fn media(req: &Request, ctx: &Context) -> Reply {
         .and_then(|c| c.attr("token"))
         .or_else(|| req.body.text_of("ConfigurationToken"));
     match action {
-        "GetServiceCapabilities" => reply(media_service_capabilities(uses)),
+        "GetServiceCapabilities" => reply(media_service_capabilities(
+            uses,
+            ctx.camera.supports_snapshot(),
+        )),
         "GetProfiles" => reply(
             profiles
                 .iter()
@@ -831,38 +839,50 @@ fn media(req: &Request, ctx: &Context) -> Reply {
             text("trt:TotalNumber", uses),
             text("trt:H264", uses)
         )),
-        "GetAudioSources" => reply(format!(
+        "GetAudioSources" if audio_uses != 0 => reply(format!(
             "<trt:AudioSources token=\"{AUDIO_SOURCE}\"><tt:Channels>1</tt:Channels></trt:AudioSources>"
         )),
-        "GetAudioSourceConfigurations" => reply(audio_source_config("trt:Configurations", uses)),
+        "GetAudioSourceConfigurations" if audio_uses != 0 => {
+            reply(audio_source_config("trt:Configurations", audio_uses))
+        }
         "GetAudioSourceConfiguration" => match config_token {
-            Some(AUDIO_SOURCE_CONFIG) => reply(audio_source_config("trt:Configuration", uses)),
+            Some(AUDIO_SOURCE_CONFIG) if audio_uses != 0 => {
+                reply(audio_source_config("trt:Configuration", audio_uses))
+            }
             _ => no_config(),
         },
-        "GetAudioSourceConfigurationOptions" => reply(el(
+        "GetAudioSourceConfigurationOptions" if audio_uses != 0 => reply(el(
             "trt:Options",
             text("tt:InputTokensAvailable", AUDIO_SOURCE),
         )),
-        "GetAudioEncoderConfigurations" => reply(audio_encoder_config("trt:Configurations", uses)),
+        "GetAudioEncoderConfigurations" if audio_uses != 0 => {
+            reply(audio_encoder_config("trt:Configurations", audio_uses))
+        }
         "GetAudioEncoderConfiguration" => match config_token {
-            Some(AUDIO_ENCODER) => reply(audio_encoder_config("trt:Configuration", uses)),
+            Some(AUDIO_ENCODER) if audio_uses != 0 => {
+                reply(audio_encoder_config("trt:Configuration", audio_uses))
+            }
             _ => no_config(),
         },
-        "GetAudioEncoderConfigurationOptions" => reply(el(
+        "GetAudioEncoderConfigurationOptions" if audio_uses != 0 => reply(el(
             "trt:Options",
             "<tt:Options><tt:Encoding>G711</tt:Encoding><tt:BitrateList><tt:Items>64</tt:Items></tt:BitrateList><tt:SampleRateList><tt:Items>8</tt:Items></tt:SampleRateList></tt:Options>",
         )),
-        "GetAudioOutputs" if ctx.camera.audio_output() => {
+        "GetAudioSources" | "GetAudioSourceConfigurations" | "GetAudioEncoderConfigurations" => {
+            reply(String::new())
+        }
+        "GetAudioSourceConfigurationOptions" | "GetAudioEncoderConfigurationOptions" => no_config(),
+        "GetAudioOutputs" if has_speaker => {
             reply(format!("<trt:AudioOutputs token=\"{AUDIO_OUTPUT}\"/>"))
         }
-        "GetAudioOutputConfigurations" if ctx.camera.audio_output() => {
+        "GetAudioOutputConfigurations" if has_speaker => {
             reply(audio_output_config("trt:Configurations", uses))
         }
-        "GetAudioOutputConfiguration" if ctx.camera.audio_output() => match config_token {
+        "GetAudioOutputConfiguration" if has_speaker => match config_token {
             Some(AUDIO_OUTPUT_CONFIG) => reply(audio_output_config("trt:Configuration", uses)),
             _ => no_config(),
         },
-        "GetAudioOutputConfigurationOptions" if ctx.camera.audio_output() => reply(el(
+        "GetAudioOutputConfigurationOptions" if has_speaker => reply(el(
             "trt:Options",
             format!(
                 "{}<tt:SendPrimacyOptions>www.onvif.org/ver20/HalfDuplex/Auto</tt:SendPrimacyOptions>{}",
@@ -870,14 +890,14 @@ fn media(req: &Request, ctx: &Context) -> Reply {
                 range("tt:OutputLevelRange", 100, 100)
             ),
         )),
-        "GetAudioDecoderConfigurations" if ctx.camera.audio_output() => {
+        "GetAudioDecoderConfigurations" if has_speaker => {
             reply(audio_decoder_config("trt:Configurations", uses))
         }
-        "GetAudioDecoderConfiguration" if ctx.camera.audio_output() => match config_token {
+        "GetAudioDecoderConfiguration" if has_speaker => match config_token {
             Some(AUDIO_DECODER) => reply(audio_decoder_config("trt:Configuration", uses)),
             _ => no_config(),
         },
-        "GetAudioDecoderConfigurationOptions" if ctx.camera.audio_output() => reply(el(
+        "GetAudioDecoderConfigurationOptions" if has_speaker => reply(el(
             "trt:Options",
             "<tt:G711DecOptions><tt:Bitrate><tt:Items>64</tt:Items></tt:Bitrate><tt:SampleRateRange><tt:Items>8</tt:Items></tt:SampleRateRange></tt:G711DecOptions>",
         )),
@@ -894,7 +914,7 @@ fn media(req: &Request, ctx: &Context) -> Reply {
             )),
             None => no_profile(),
         },
-        "GetSnapshotUri" => match find_profile(ctx, req) {
+        "GetSnapshotUri" if ctx.camera.supports_snapshot() => match find_profile(ctx, req) {
             Some(_) => reply(el(
                 "trt:MediaUri",
                 format!(
@@ -918,6 +938,12 @@ fn media(req: &Request, ctx: &Context) -> Reply {
                     "Encoder settings are read-only over ONVIF",
                 )),
             }
+        }
+        "SetAudioEncoderConfiguration" | "SetAudioSourceConfiguration" if audio_uses == 0 => {
+            no_config()
+        }
+        "SetAudioOutputConfiguration" | "SetAudioDecoderConfiguration" if !has_speaker => {
+            no_config()
         }
         "SetAudioEncoderConfiguration" => {
             let Some(config) = req.body.child("Configuration") else {

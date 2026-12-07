@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+umask 077
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+ifconfig wlan0 "$(cat /oyc/recovery-ip)" netmask 255.255.255.252 up
+/patch/bin/hostapd -B -P /tmp/oyc-recovery.pid /oyc/recovery-ap.conf
+udhcpd /oyc/recovery-dhcp.conf
+printf 'OYC recovery Wi-Fi ready\n'

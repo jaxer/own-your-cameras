@@ -107,7 +107,9 @@ fn step(offset: i128) -> io::Result<()> {
         return Err(io::Error::other("refusing a clock before 1970"));
     }
     let ts = libc::timespec {
-        tv_sec: (target / 1_000_000_000) as libc::time_t,
+        tv_sec: (target / 1_000_000_000)
+            .try_into()
+            .map_err(|_| io::Error::other("NTP time exceeds the system clock range"))?,
         tv_nsec: (target % 1_000_000_000) as _,
     };
     // SAFETY: a valid timespec on the stack; CLOCK_REALTIME needs root, which the camera runtime has.

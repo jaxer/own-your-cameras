@@ -1,0 +1,65 @@
+#!/bin/sh
+# Apply DHCP addresses with only the owner-specified host routes.
+set -eu
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+private_ipv4() (
+    case "$1" in *[!0-9.]*|'') exit 1 ;; esac
+    IFS=.
+    set -- $1
+    [ "$#" = 4 ] || exit 1
+    for octet do
+        case "$octet" in 0|[1-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;; *) exit 1 ;; esac
+        [ "$octet" -le 255 ] || exit 1
+    done
+    case "$1.$2" in
+        10.*|192.168) ;;
+        172.*) [ "$2" -ge 16 ] && [ "$2" -le 31 ] ;;
+        *) exit 1 ;;
+    esac
+)
+
+[ "${interface:-}" = wlan0 ] || exit 1
+work=/tmp/oyc-wifi
+
+remove_lease() {
+    ip route flush dev wlan0 || {
+        ifconfig wlan0 0.0.0.0
+        return 1
+    }
+    ifconfig wlan0 0.0.0.0
+}
+
+case "$1" in
+    deconfig)
+        rm -f "$work/ready"
+        remove_lease
+        ;;
+    renew|bound)
+        rm -f "$work/ready"
+        trap '[ -f "$work/ready" ] || remove_lease' EXIT
+        private_ipv4 "$ip"
+        ip route flush dev wlan0
+        ifconfig wlan0 "$ip" netmask 255.255.255.255 up
+        has_peer=
+        while read -r host gateway extra || [ -n "${host:-}" ]; do
+            [ -n "$host" ] || continue
+            [ -z "$extra" ] || exit 1
+            private_ipv4 "$host"
+            if [ -n "$gateway" ]; then
+                private_ipv4 "$gateway"
+                route add -host "$gateway" dev wlan0 2>/dev/null ||
+                    route -n | grep -q "^$gateway "
+                route del -host "$host" dev wlan0 2>/dev/null || :
+                route add -host "$host" gw "$gateway" dev wlan0
+            else
+                route del -host "$host" dev wlan0 2>/dev/null || :
+                route add -host "$host" dev wlan0
+            fi
+            has_peer=1
+        done < "$work/hosts"
+        [ -n "$has_peer" ] || { printf 'OYC Wi-Fi needs at least one peer address\n' >&2; exit 1; }
+        printf '%s\n' "$ip" > "$work/ready"
+        ;;
+esac
